@@ -490,20 +490,52 @@ box-shadow:var(--shadow);padding:36px 40px;width:340px;max-width:100%}
 .addrwrap{position:relative}.addrsuggest{position:absolute;left:0;right:0;top:100%;z-index:20;background:var(--panel);border:1px solid var(--border);border-radius:10px;box-shadow:var(--shadow);overflow:hidden;display:none}.addrsuggest div{padding:8px 12px;cursor:pointer}.addrsuggest div:hover{background:var(--hover)}
 .aibadge{background:#7c3aed;color:#fff;font-size:12px;font-weight:600;border-radius:6px;padding:2px 8px}
 .srcbadge{background:var(--chip);color:var(--muted);font-size:12px;border-radius:6px;padding:2px 8px}
+/* ---- mobile topbar + drawer (desktop hidden) ---- */
+.topbar,.scrim{display:none}
+.batchops{display:contents}
 /* ---- responsive ---- */
 @media(max-width:1100px){.shell{grid-template-columns:200px 320px minmax(0,1fr)}
 .shell.settings{grid-template-columns:200px 190px minmax(0,1fr)}}
 @media(max-width:820px){
 .shell{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
-.nav{flex-direction:row;flex-wrap:wrap;align-items:center;border-right:0;
-border-bottom:1px solid var(--border);padding:10px;overflow:visible}
-.navtop,.navscroll,.navbottom{display:contents}
-.nav h4,.nav .folders,.nav .accttoggle{display:none}.brand{padding:2px 8px}
-.listpane{border-right:0}
+.shell.settings{grid-template-rows:auto auto minmax(0,1fr)}
+.shell.two{grid-template-columns:minmax(0,1fr)}
+/* one compact top bar: menu + brand + unread badge + compose */
+.topbar{display:flex;align-items:center;gap:10px;flex:none;
+padding:8px 12px;background:var(--panel2);border-bottom:1px solid var(--border)}
+.topbar .menubtn{background:transparent;color:var(--fg);border:1px solid var(--border);
+border-radius:8px;padding:5px 11px;font-size:17px;line-height:1.2;flex:none}
+.topbar .brand{padding:0;font-size:18px}
+.topbar .count{background:var(--badge);color:#fff;font-size:12px;border-radius:999px;
+padding:0 7px;line-height:18px}
+.topbar .spacer{flex:1}
+.topbar .composebtn{padding:7px 14px;flex:none}
+/* nav becomes a slide-in drawer */
+.nav{position:fixed;top:0;bottom:0;left:0;z-index:60;width:min(300px,85vw);
+transform:translateX(-105%);transition:transform .22s ease;
+box-shadow:var(--shadow)}
+body.drawer-open .nav{transform:none}
+.scrim{display:block;position:fixed;inset:0;z-index:55;background:rgba(0,0,0,.45);
+opacity:0;pointer-events:none;transition:opacity .22s ease}
+body.drawer-open .scrim{opacity:1;pointer-events:auto}
+.listpane{border-right:0;min-height:0}
+/* compact list head so the message list gets the height */
+.listhead{padding:10px 12px 8px}
+.listhead h2{font-size:16px;margin:0 0 8px}
+.searchrow button{padding:7px 12px;flex:none}
+.filters{flex-wrap:nowrap;overflow-x:auto;margin-top:8px;padding-bottom:2px}
+.filters a{white-space:nowrap;flex:none}
+.filters .muted{white-space:nowrap}
+/* batch ops hidden until something is selected */
+.batchbar{padding:7px 12px}
+.batchbar:not(.has-sel) .batchops{display:none}
+.batchbar .selcount{color:var(--muted)}
+.msg{padding:11px 12px}
 .shell:not(.reading) .readpane{display:none}
 .shell.reading .listpane{display:none}
-.readpane{padding:14px}
-.shell.settings{grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto minmax(0,1fr)}
+.readpane{padding:10px}
+.readcard{padding:16px}
+.toolbar{position:sticky;top:-10px;background:var(--panel);padding:10px 0 8px;z-index:5}
 .subnav{display:flex;gap:6px;align-items:center;overflow-x:auto;overflow-y:hidden;
 border-right:0;border-bottom:1px solid var(--border);padding:10px}
 .subnav h3{margin:0 6px 0 0;white-space:nowrap}
@@ -514,7 +546,15 @@ border-right:0;border-bottom:1px solid var(--border);padding:10px}
 </style></head><body class="density-{{.Prefs.Density}}">
 {{end}}
 {{define "nav"}}
-<nav class="nav">
+<div class="topbar">
+<button type="button" class="menubtn" id="menubtn" aria-label="打开菜单" aria-expanded="false">☰</button>
+<span class="brand">邮枢<small>YouShu</small></span>
+<span class="count" data-unread-total{{if not .Counts.Unread}} style="display:none"{{end}}>{{.Counts.Unread}}</span>
+<span class="spacer"></span>
+<a href="/compose"><button type="button" class="composebtn">✎ 写信</button></a>
+</div>
+<div class="scrim" id="scrim"></div>
+<nav class="nav" id="drawer">
 <div class="navtop">
 <div class="brand">邮枢<small>YouShu</small></div>
 <a href="/compose" style="margin:0 2px 12px"><button type="button" style="width:100%">✎ 写信</button></a>
@@ -564,6 +604,23 @@ border-right:0;border-bottom:1px solid var(--border);padding:10px}
 </nav>
 <script>
 (function(){
+// Mobile drawer: ☰ opens, scrim / nav link / Esc closes.
+var menuBtn=document.getElementById('menubtn');
+var scrim=document.getElementById('scrim');
+function setDrawer(on){
+  document.body.classList.toggle('drawer-open',on);
+  if(menuBtn)menuBtn.setAttribute('aria-expanded',on?'true':'false');
+}
+if(menuBtn)menuBtn.addEventListener('click',function(){
+  setDrawer(!document.body.classList.contains('drawer-open'));
+});
+if(scrim)scrim.addEventListener('click',function(){setDrawer(false);});
+document.querySelectorAll('#drawer a').forEach(function(a){
+  a.addEventListener('click',function(){setDrawer(false);});
+});
+document.addEventListener('keydown',function(e){
+  if(e.key==='Escape')setDrawer(false);
+});
 // Account folder collapse: default only the selected account is expanded
 // (server-rendered); user toggles are remembered in localStorage. The
 // selected account is always expanded on load.
@@ -667,9 +724,11 @@ const pages = `
 </div></div>
 <form method="post" action="/batch" id="batchform" style="display:contents">
 <input type="hidden" name="back" value="{{.ListURL}}">
-<div class="batchbar">
+<div class="batchbar" id="batchbar">
 <label style="display:flex;gap:5px;align-items:center">
 <input type="checkbox" id="checkall"> 全选本页</label>
+<span class="selcount" id="selcount"></span>
+<span class="batchops">
 <button class="plain" name="op" value="read">标已读</button>
 <button class="plain" name="op" value="unread">标未读</button>
 <button class="plain" name="op" value="star">★ 星标</button>
@@ -682,6 +741,7 @@ const pages = `
 {{if .AccountID}}<select name="dest" title="移动到">
 {{range index .FoldersByAccount .AccountID}}{{if ne .Name $.Folder}}<option value="{{.Name}}">移到：{{.Label}}</option>{{end}}{{end}}
 </select><button class="plain" name="op" value="move">移动</button>{{end}}
+</span>
 </div>
 <div class="msglist">
 {{range .Messages}}
@@ -703,9 +763,23 @@ const pages = `
 </div>
 </form>
 <script>
+(function(){
+var bar=document.getElementById('batchbar');
+var label=document.getElementById('selcount');
+function refresh(){
+  var n=document.querySelectorAll('.msgcheck:checked').length;
+  if(bar)bar.classList.toggle('has-sel',n>0);
+  if(label)label.textContent=n?('已选 '+n+' 封'):'';
+}
 document.getElementById('checkall').addEventListener('change',function(e){
   document.querySelectorAll('.msgcheck').forEach(function(c){c.checked=e.target.checked});
+  refresh();
 });
+document.querySelectorAll('.msgcheck').forEach(function(c){
+  c.addEventListener('change',refresh);
+});
+refresh();
+})();
 </script>
 {{if or .PrevURL .NextURL}}<div class="pager">
 {{if .PrevURL}}<a href="{{.PrevURL}}">← 上一页</a>{{end}}
