@@ -1,0 +1,116 @@
+#!/bin/bash
+
+LOG_FILE="${TRIM_PKGVAR}/info.log"
+PID_FILE="${TRIM_PKGVAR}/app.pid"
+
+# app/ 目录安装后对应 TRIM_APPDEST（target/）
+SERVER_BIN="${TRIM_APPDEST}/server/youshu-server"
+
+# 服务端环境变量：
+# - YOUSHU_DATA_DIR：本地数据（SQLite/索引/配置）目录
+# - YOUSHU_LISTEN：飞牛桌面入口直连端口，靠应用登录口令保护
+# - YOUSHU_ADMIN_PASSWORD_FILE：安装向导设置的界面登录口令文件
+export YOUSHU_DATA_DIR="${TRIM_PKGVAR}"
+export YOUSHU_LISTEN="0.0.0.0:18787"
+export YOUSHU_ADMIN_PASSWORD_FILE="${TRIM_PKGVAR}/admin_password"
+
+log_msg() {
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG_FILE}"
+}
+
+check_process() {
+    local pid=$1
+    if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+        return 0  # process exist
+    else
+        return 1  # process not exist
+    fi
+}
+
+status() {
+    if [ -f "${PID_FILE}" ]; then
+        pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
+        if check_process "${pid}"; then
+            return 0
+        else
+            # Process is not running but pidfile exists - clean it up
+            rm -f "${PID_FILE}"
+        fi
+    fi
+    return 1
+}
+
+start_process() {
+    if status; then
+        return 0
+    fi
+
+    mkdir -p "${TRIM_PKGVAR}"
+    if [ ! -x "${SERVER_BIN}" ]; then
+        log_msg "ERROR: server binary not found or not executable: ${SERVER_BIN}"
+        return 1
+    fi
+
+    log_msg "Starting youshu-server (listen=${YOUSHU_LISTEN}, data=${YOUSHU_DATA_DIR}) ..."
+    "${SERVER_BIN}" >> "${LOG_FILE}" 2>&1 &
+    printf "%s" "$!" > "${PID_FILE}"
+    log_msg "youshu-server started, pid=$!"
+    return 0
+}
+
+stop_process() {
+    log_msg "Stopping youshu-server ..."
+
+    if [ -r "${PID_FILE}" ]; then
+        pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
+        log_msg "pid=${pid}"
+        if ! check_process "${pid}"; then
+            rm -f "${PID_FILE}"
+            log_msg "remove pid file 1"
+            return 0
+        fi
+
+        log_msg "send TERM signal to PID:${pid}..."
+        kill -TERM "${pid}" >> "${LOG_FILE}" 2>&1
+
+        local count=0
+        while check_process "${pid}" && [ $count -lt 10 ]; do
+            sleep 1
+            count=$((count + 1))
+            log_msg "waiting process terminal... (${count}s/10s)"
+        done
+
+        if check_process "${pid}"; then
+            log_msg "send KILL signal to PID:${pid}..."
+            kill -KILL "${pid}"
+            sleep 1
+        else
+            log_msg "process killed... "
+        fi
+        rm -f "${PID_FILE}"
+    fi
+
+    return 0
+}
+
+case $1 in
+start)
+    # run start command. exit 0 if success, exit 1 if failed
+    start_process
+    ;;
+stop)
+    # run stop command. exit 0 if success, exit 1 if failed
+    stop_process
+    ;;
+status)
+    # check application status command. exit 0 if running, exit 3 if not running
+    if status; then
+        exit 0
+    else
+        exit 3
+    fi
+    ;;
+*)
+    exit 1
+    ;;
+esac

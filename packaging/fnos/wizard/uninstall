@@ -1,0 +1,33 @@
+[
+  {
+    "stepTitle": "卸载邮枢",
+    "items": [
+      {
+        "type": "tips",
+        "helpText": "请选择是否保留邮枢的本地数据（账号配置、已同步邮件与搜索索引）。保留数据时，重新安装后可继续使用；删除数据将清空应用数据目录，且不可恢复（邮箱服务器上的邮件不受影响）。"
+      },
+      {
+        "type": "radio",
+        "field": "wizard_uninstall_data",
+        "label": "本地数据",
+        "initValue": "keep",
+        "options": [
+          {
+            "label": "保留本地数据",
+            "value": "keep"
+          },
+          {
+            "label": "删除本地数据",
+            "value": "delete"
+          }
+        ],
+        "rules": [
+          {
+            "required": true,
+            "message": "请选择是否保留本地数据"
+          }
+        ]
+      }
+    ]
+  }
+]

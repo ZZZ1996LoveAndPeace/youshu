@@ -1,0 +1,14 @@
+appname               = youshu
+version               = 0.1.1
+display_name          = 邮枢
+desc                  = 人机共用的聚合邮箱：多账号 IMAP 同步、全文搜索，并提供 MCP 接口供 AI 助手筛选、标记与代发邮件。
+platform              = x86
+source                = thirdparty
+maintainer            = gavin
+distributor           = gavin
+os_min_version        = 1.1.3100
+desktop_uidir         = ui
+desktop_applaunchname = youshu.Application
+ctl_stop              = true
+service_port          = 18787
+checkport             = true

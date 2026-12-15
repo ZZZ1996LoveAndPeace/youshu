@@ -1,0 +1,12 @@
+#!/bin/bash
+
+### This script is called after the user uninstalls the application.
+### wizard/uninstall 中 wizard_uninstall_data 以同名环境变量传入：
+### keep=保留本地数据（默认），delete=清空应用数据目录。
+
+if [ "${wizard_uninstall_data:-keep}" = "delete" ] && [ -n "${TRIM_PKGVAR:-}" ] && [ -d "${TRIM_PKGVAR}" ]; then
+    # 只清理 TRIM_PKGVAR 内容本身，保留目录；不触碰其他路径。
+    find "${TRIM_PKGVAR}" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+fi
+
+exit 0

@@ -1,0 +1,13 @@
+{
+    ".url": {
+        "youshu.Application": {
+            "title": "邮枢",
+            "icon": "images/icon_{0}.png",
+            "type": "url",
+            "protocol": "http",
+            "port": "18787",
+            "url": "/",
+            "allUsers": false
+        }
+    }
+}

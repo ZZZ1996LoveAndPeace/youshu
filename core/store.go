@@ -1,0 +1,335 @@
+package core
+
+import (
+	"database/sql"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+type Store struct {
+	db    *sql.DB
+	vault *Vault
+}
+
+func OpenStore(dataDir string, vault *Vault) (*Store, error) {
+	dsn := "file:" + filepath.Join(dataDir, "youshu.db") + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1) // sqlite: serialize writers
+	s := &Store{db: db, vault: vault}
+	if err := s.migrate(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Store) migrate() error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS accounts(
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			email TEXT NOT NULL UNIQUE,
+			provider TEXT NOT NULL,
+			imap_host TEXT NOT NULL,
+			imap_port INTEGER NOT NULL DEFAULT 993,
+			auth_code_enc TEXT NOT NULL,
+			history_range TEXT NOT NULL DEFAULT '90d',
+			last_uid INTEGER NOT NULL DEFAULT 0,
+			uid_validity INTEGER NOT NULL DEFAULT 0,
+			last_sync_at INTEGER,
+			last_error TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS messages(
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+			folder TEXT NOT NULL DEFAULT 'INBOX',
+			uid INTEGER NOT NULL,
+			message_id TEXT NOT NULL DEFAULT '',
+			subject TEXT NOT NULL DEFAULT '',
+			from_addr TEXT NOT NULL DEFAULT '',
+			to_addr TEXT NOT NULL DEFAULT '',
+			date INTEGER NOT NULL DEFAULT 0,
+			snippet TEXT NOT NULL DEFAULT '',
+			body_text TEXT NOT NULL DEFAULT '',
+			body_html TEXT NOT NULL DEFAULT '',
+			seen INTEGER NOT NULL DEFAULT 0,
+			flagged INTEGER NOT NULL DEFAULT 0,
+			has_attach INTEGER NOT NULL DEFAULT 0,
+			size INTEGER NOT NULL DEFAULT 0,
+			UNIQUE(account_id, folder, uid))`,
+		`CREATE INDEX IF NOT EXISTS idx_msg_date ON messages(date DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_msg_unseen ON messages(seen, date DESC)`,
+		`CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS mcp_tokens(
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT NOT NULL,
+			token_hash TEXT NOT NULL UNIQUE,
+			scope TEXT NOT NULL, -- read | organize | send
+			created_at INTEGER NOT NULL)`,
+	}
+	for _, q := range stmts {
+		if _, err := s.db.Exec(q); err != nil {
+			return fmt.Errorf("migrate: %w", err)
+		}
+	}
+	// FTS5 full-text index; fall back to LIKE if unavailable.
+	if _, err := s.db.Exec(`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(subject, from_addr, body_text, content='messages', content_rowid='id')`); err == nil {
+		s.db.Exec(`CREATE TRIGGER IF NOT EXISTS msg_ai AFTER INSERT ON messages BEGIN
+			INSERT INTO messages_fts(rowid, subject, from_addr, body_text) VALUES (new.id, new.subject, new.from_addr, new.body_text); END`)
+		s.db.Exec(`CREATE TRIGGER IF NOT EXISTS msg_ad AFTER DELETE ON messages BEGIN
+			INSERT INTO messages_fts(messages_fts, rowid, subject, from_addr, body_text) VALUES('delete', old.id, old.subject, old.from_addr, old.body_text); END`)
+	}
+	return nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+// --- settings ---
+
+func (s *Store) GetSetting(key string) (string, bool) {
+	var v string
+	err := s.db.QueryRow(`SELECT value FROM settings WHERE key=?`, key).Scan(&v)
+	return v, err == nil
+}
+
+func (s *Store) SetSetting(key, value string) error {
+	_, err := s.db.Exec(`INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
+	return err
+}
+
+// --- accounts ---
+
+func (s *Store) CreateAccount(email, provider, host string, port int, authCode string, hr HistoryRange) (*Account, error) {
+	enc, err := s.vault.Encrypt(authCode)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	res, err := s.db.Exec(`INSERT INTO accounts(email,provider,imap_host,imap_port,auth_code_enc,history_range,created_at) VALUES(?,?,?,?,?,?,?)`,
+		email, provider, host, port, enc, string(hr), now.Unix())
+	if err != nil {
+		return nil, err
+	}
+	id, _ := res.LastInsertId()
+	return s.GetAccount(id)
+}
+
+func scanAccount(row interface{ Scan(...any) error }) (*Account, error) {
+	var a Account
+	var hr string
+	var lastSync sql.NullInt64
+	var created int64
+	err := row.Scan(&a.ID, &a.Email, &a.Provider, &a.IMAPHost, &a.IMAPPort, &hr, &a.LastUID, &lastSync, &a.LastError, &created)
+	if err != nil {
+		return nil, err
+	}
+	a.HistoryRange = HistoryRange(hr)
+	a.CreatedAt = time.Unix(created, 0)
+	if lastSync.Valid {
+		t := time.Unix(lastSync.Int64, 0)
+		a.LastSyncAt = &t
+	}
+	return &a, nil
+}
+
+const accountCols = `id,email,provider,imap_host,imap_port,history_range,last_uid,last_sync_at,last_error,created_at`
+
+func (s *Store) GetAccount(id int64) (*Account, error) {
+	return scanAccount(s.db.QueryRow(`SELECT `+accountCols+` FROM accounts WHERE id=?`, id))
+}
+
+func (s *Store) ListAccounts() ([]*Account, error) {
+	rows, err := s.db.Query(`SELECT ` + accountCols + ` FROM accounts ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Account
+	for rows.Next() {
+		a, err := scanAccount(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteAccount(id int64) error {
+	_, err := s.db.Exec(`DELETE FROM accounts WHERE id=?`, id)
+	return err
+}
+
+func (s *Store) AccountAuthCode(id int64) (string, error) {
+	var enc string
+	if err := s.db.QueryRow(`SELECT auth_code_enc FROM accounts WHERE id=?`, id).Scan(&enc); err != nil {
+		return "", err
+	}
+	return s.vault.Decrypt(enc)
+}
+
+func (s *Store) AccountSyncState(id int64) (lastUID, uidValidity uint32, err error) {
+	err = s.db.QueryRow(`SELECT last_uid, uid_validity FROM accounts WHERE id=?`, id).Scan(&lastUID, &uidValidity)
+	return
+}
+
+func (s *Store) UpdateSyncState(id int64, lastUID, uidValidity uint32, syncErr string) error {
+	_, err := s.db.Exec(`UPDATE accounts SET last_uid=?, uid_validity=?, last_sync_at=?, last_error=? WHERE id=?`,
+		lastUID, uidValidity, time.Now().Unix(), syncErr, id)
+	return err
+}
+
+// --- messages ---
+
+func (s *Store) UpsertMessage(m *Message) error {
+	_, err := s.db.Exec(`INSERT INTO messages(account_id,folder,uid,message_id,subject,from_addr,to_addr,date,snippet,body_text,body_html,seen,flagged,has_attach,size)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(account_id,folder,uid) DO UPDATE SET seen=excluded.seen, flagged=excluded.flagged`,
+		m.AccountID, m.Folder, m.UID, m.MessageID, m.Subject, m.From, m.To, m.Date.Unix(),
+		m.Snippet, m.BodyText, m.BodyHTML, b2i(m.Seen), b2i(m.Flagged), b2i(m.HasAttach), m.Size)
+	return err
+}
+
+func b2i(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+type ListOptions struct {
+	AccountID  int64 // 0 = all
+	UnseenOnly bool
+	Query      string
+	Limit      int
+	Offset     int
+}
+
+func (s *Store) ListMessages(o ListOptions) ([]*Message, error) {
+	if o.Limit <= 0 || o.Limit > 200 {
+		o.Limit = 50
+	}
+	var where []string
+	var args []any
+	if o.AccountID > 0 {
+		where = append(where, "m.account_id=?")
+		args = append(args, o.AccountID)
+	}
+	if o.UnseenOnly {
+		where = append(where, "m.seen=0")
+	}
+	join := ""
+	if strings.TrimSpace(o.Query) != "" {
+		// FTS5 with LIKE fallback handled by caller retry; use LIKE for
+		// substring/CJK friendliness in MVP.
+		where = append(where, "(m.subject LIKE ? OR m.from_addr LIKE ? OR m.body_text LIKE ?)")
+		like := "%" + o.Query + "%"
+		args = append(args, like, like, like)
+	}
+	q := `SELECT m.id,m.account_id,a.email,m.folder,m.uid,m.message_id,m.subject,m.from_addr,m.to_addr,m.date,m.snippet,m.seen,m.flagged,m.has_attach,m.size
+		FROM messages m JOIN accounts a ON a.id=m.account_id ` + join
+	if len(where) > 0 {
+		q += " WHERE " + strings.Join(where, " AND ")
+	}
+	q += " ORDER BY m.date DESC LIMIT ? OFFSET ?"
+	args = append(args, o.Limit, o.Offset)
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Message
+	for rows.Next() {
+		var m Message
+		var date int64
+		var seen, flagged, attach int
+		if err := rows.Scan(&m.ID, &m.AccountID, &m.AccountMail, &m.Folder, &m.UID, &m.MessageID, &m.Subject, &m.From, &m.To, &date, &m.Snippet, &seen, &flagged, &attach, &m.Size); err != nil {
+			return nil, err
+		}
+		m.Date = time.Unix(date, 0)
+		m.Seen, m.Flagged, m.HasAttach = seen == 1, flagged == 1, attach == 1
+		out = append(out, &m)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetMessage(id int64) (*Message, error) {
+	var m Message
+	var date int64
+	var seen, flagged, attach int
+	err := s.db.QueryRow(`SELECT m.id,m.account_id,a.email,m.folder,m.uid,m.message_id,m.subject,m.from_addr,m.to_addr,m.date,m.snippet,m.body_text,m.body_html,m.seen,m.flagged,m.has_attach,m.size
+		FROM messages m JOIN accounts a ON a.id=m.account_id WHERE m.id=?`, id).
+		Scan(&m.ID, &m.AccountID, &m.AccountMail, &m.Folder, &m.UID, &m.MessageID, &m.Subject, &m.From, &m.To, &date, &m.Snippet, &m.BodyText, &m.BodyHTML, &seen, &flagged, &attach, &m.Size)
+	if err != nil {
+		return nil, err
+	}
+	m.Date = time.Unix(date, 0)
+	m.Seen, m.Flagged, m.HasAttach = seen == 1, flagged == 1, attach == 1
+	return &m, nil
+}
+
+func (s *Store) SetMessageSeen(id int64, seen bool) error {
+	_, err := s.db.Exec(`UPDATE messages SET seen=? WHERE id=?`, b2i(seen), id)
+	return err
+}
+
+func (s *Store) UnreadCount(accountID int64) (int, error) {
+	var n int
+	q := `SELECT COUNT(*) FROM messages WHERE seen=0`
+	var err error
+	if accountID > 0 {
+		err = s.db.QueryRow(q+` AND account_id=?`, accountID).Scan(&n)
+	} else {
+		err = s.db.QueryRow(q).Scan(&n)
+	}
+	return n, err
+}
+
+// --- MCP tokens ---
+
+func (s *Store) CreateMCPToken(name, tokenHash, scope string) error {
+	_, err := s.db.Exec(`INSERT INTO mcp_tokens(name,token_hash,scope,created_at) VALUES(?,?,?,?)`, name, tokenHash, scope, time.Now().Unix())
+	return err
+}
+
+func (s *Store) MCPTokenScope(tokenHash string) (string, bool) {
+	var scope string
+	err := s.db.QueryRow(`SELECT scope FROM mcp_tokens WHERE token_hash=?`, tokenHash).Scan(&scope)
+	return scope, err == nil
+}
+
+type MCPTokenInfo struct {
+	ID        int64
+	Name      string
+	Scope     string
+	CreatedAt time.Time
+}
+
+func (s *Store) ListMCPTokens() ([]MCPTokenInfo, error) {
+	rows, err := s.db.Query(`SELECT id,name,scope,created_at FROM mcp_tokens ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MCPTokenInfo
+	for rows.Next() {
+		var t MCPTokenInfo
+		var created int64
+		if err := rows.Scan(&t.ID, &t.Name, &t.Scope, &created); err != nil {
+			return nil, err
+		}
+		t.CreatedAt = time.Unix(created, 0)
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteMCPToken(id int64) error {
+	_, err := s.db.Exec(`DELETE FROM mcp_tokens WHERE id=?`, id)
+	return err
+}

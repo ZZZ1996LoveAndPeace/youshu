@@ -1,0 +1,15 @@
+#!/bin/bash
+
+### This script is called after the user installs the application.
+### wizard/install 中 wizard_admin_password 以同名环境变量传入。
+
+mkdir -p "${TRIM_PKGVAR}"
+
+if [ -n "${wizard_admin_password:-}" ]; then
+    # 写入界面登录口令供服务读取（YOUSHU_ADMIN_PASSWORD_FILE 指向此文件）。
+    # umask 077 + chmod 600，确保仅应用用户可读；不把口令写进日志。
+    ( umask 077; printf '%s' "${wizard_admin_password}" > "${TRIM_PKGVAR}/admin_password" )
+    chmod 600 "${TRIM_PKGVAR}/admin_password"
+fi
+
+exit 0
