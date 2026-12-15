@@ -8,7 +8,7 @@
 //	YOUSHU_ADMIN_PASSWORD      UI password (or YOUSHU_ADMIN_PASSWORD_FILE,
 //	                           or first-run setup page)
 //	YOUSHU_MASTER_PASSWORD     derive auth-code encryption key from password
-//	YOUSHU_MCP_TOKEN_READ / _ORGANIZE / _SEND   optional preset MCP tokens
+//	YOUSHU_MCP_TOKEN_READ / _ORGANIZE / _SEND / _PURGE   optional preset MCP tokens
 //	YOUSHU_SYNC_INTERVAL_MIN   sync interval minutes (default 5)
 package main
 

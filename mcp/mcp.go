@@ -1,9 +1,11 @@
 // Package mcp exposes YouShu core as an MCP (Model Context Protocol)
 // streamable-HTTP server with permission-scoped bearer tokens:
 //
-//	mail:read     – list/search/read
-//	mail:organize – mark_read/mark_unread + sync + create/list drafts
+//	mail:read     – list/search/read, folders, attachments
+//	mail:organize – mark/star/move/archive/delete-to-trash + sync + drafts
 //	mail:send     – send_mail/send_draft direct sending, high risk
+//	mail:purge    – purge_message permanent expunge, irreversible;
+//	                deliberately not implied by mail:send
 //
 // AI sending defaults to draft-then-human-approval: create_draft only
 // needs mail:organize and lands in the UI draft box; direct sending
@@ -48,6 +50,7 @@ func (h *Handler) authPermissions(r *http.Request) (map[string]bool, bool) {
 		"YOUSHU_MCP_TOKEN_READ":     "read",
 		"YOUSHU_MCP_TOKEN_ORGANIZE": "organize",
 		"YOUSHU_MCP_TOKEN_SEND":     "send",
+		"YOUSHU_MCP_TOKEN_PURGE":    "purge",
 	} {
 		if v := os.Getenv(env); v != "" && v == token {
 			return permSet(core.ScopePermissions(scope)), true
@@ -117,7 +120,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"protocolVersion": "2025-03-26",
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
 			"serverInfo":      map[string]any{"name": "youshu", "version": core.Version},
-			"instructions":    "YouShu aggregated mailbox. Tools enforce token permissions (mail:read / mail:organize / mail:send).",
+			"instructions":    "YouShu aggregated mailbox. Tools enforce token permissions (mail:read / mail:organize / mail:send / mail:purge). Delete moves to trash; purge is permanent and needs mail:purge.",
 		})
 	case "notifications/initialized", "notifications/cancelled":
 		w.WriteHeader(http.StatusAccepted)
@@ -151,11 +154,16 @@ func prop(typ, desc string) map[string]any { return map[string]any{"type": typ, 
 
 var tools = []toolDef{
 	{"list_accounts", "List configured email accounts with unread counts.", schema(map[string]any{}), core.PermMailRead},
-	{"list_messages", "List messages, newest first. Filter by account_id and unseen_only.", schema(map[string]any{
-		"account_id":  prop("integer", "account id, omit for all accounts"),
-		"unseen_only": prop("boolean", "only unread messages"),
-		"limit":       prop("integer", "max messages (default 50)"),
-		"offset":      prop("integer", "pagination offset"),
+	{"list_messages", "List messages, newest first. Defaults to INBOX across accounts; pass folder (raw name from list_folders, needs account_id) for a specific folder, flagged_only for starred across folders.", schema(map[string]any{
+		"account_id":   prop("integer", "account id, omit for all accounts"),
+		"folder":       prop("string", "raw folder name (see list_folders); requires account_id"),
+		"unseen_only":  prop("boolean", "only unread messages"),
+		"flagged_only": prop("boolean", "only starred messages"),
+		"limit":        prop("integer", "max messages (default 50)"),
+		"offset":       prop("integer", "pagination offset"),
+	}), core.PermMailRead},
+	{"list_folders", "List folders per account with special-use kind (inbox/sent/drafts/trash/junk/archive), unread and total counts.", schema(map[string]any{
+		"account_id": prop("integer", "account id, omit for all accounts"),
 	}), core.PermMailRead},
 	{"search_messages", "Full-text search across subject, sender and body.", schema(map[string]any{
 		"query":       prop("string", "search keywords"),
@@ -172,6 +180,28 @@ var tools = []toolDef{
 	{"mark_unread", "Mark a message as unread; syncs back to the mail server.", schema(map[string]any{
 		"message_id": prop("integer", "message id"),
 	}, "message_id"), core.PermMailOrganize},
+	{"mark_starred", "Star a message; syncs \\Flagged back to the mail server.", schema(map[string]any{
+		"message_id": prop("integer", "message id"),
+	}, "message_id"), core.PermMailOrganize},
+	{"mark_unstarred", "Remove the star from a message; syncs back to the mail server.", schema(map[string]any{
+		"message_id": prop("integer", "message id"),
+	}, "message_id"), core.PermMailOrganize},
+	{"move_message", "Move a message to another folder of the same account. folder accepts a raw name (list_folders), display name, or keyword inbox/sent/drafts/trash/junk/archive. Local message id may change.", schema(map[string]any{
+		"message_id": prop("integer", "message id"),
+		"folder":     prop("string", "destination folder"),
+	}, "message_id", "folder"), core.PermMailOrganize},
+	{"delete_message", "Delete a message: moves it to the account Trash folder. If the account has no trash folder, marks \\Deleted on the server and hides it locally (still on server until expunged). Use purge_message for permanent deletion.", schema(map[string]any{
+		"message_id": prop("integer", "message id"),
+	}, "message_id"), core.PermMailOrganize},
+	{"archive_message", "Move a message to the account Archive folder (created if missing and server allows).", schema(map[string]any{
+		"message_id": prop("integer", "message id"),
+	}, "message_id"), core.PermMailOrganize},
+	{"purge_message", "PERMANENTLY delete a message from the server (expunge). Irreversible. Requires mail:purge.", schema(map[string]any{
+		"message_id": prop("integer", "message id"),
+	}, "message_id"), core.PermMailPurge},
+	{"list_attachments", "List attachment metadata (filename, size, part id) for a message. Bytes are downloaded in the web UI on demand.", schema(map[string]any{
+		"message_id": prop("integer", "message id"),
+	}, "message_id"), core.PermMailRead},
 	{"sync_account", "Trigger an immediate sync for one account (or all when omitted).", schema(map[string]any{
 		"account_id": prop("integer", "account id, omit for all"),
 	}), core.PermMailOrganize},
@@ -277,13 +307,24 @@ func (h *Handler) callTool(w http.ResponseWriter, req rpcRequest, perms map[stri
 		}
 		toolResult(w, req.ID, map[string]any{"accounts": out}, false)
 	case "list_messages", "search_messages":
-		msgs, err := h.svc.Store.ListMessages(core.ListOptions{
-			AccountID:  intArg("account_id"),
-			UnseenOnly: boolArg("unseen_only"),
-			Query:      strArg("query"),
-			Limit:      int(intArg("limit")),
-			Offset:     int(intArg("offset")),
-		})
+		opts := core.ListOptions{
+			AccountID:   intArg("account_id"),
+			UnseenOnly:  boolArg("unseen_only"),
+			FlaggedOnly: boolArg("flagged_only"),
+			Query:       strArg("query"),
+			Limit:       int(intArg("limit")),
+			Offset:      int(intArg("offset")),
+		}
+		if def.Name == "list_messages" {
+			if folder := strArg("folder"); folder != "" {
+				opts.Folder = folder
+			} else if opts.FlaggedOnly {
+				opts.ExcludeTrashJunk = true
+			} else {
+				opts.InboxOnly = true
+			}
+		}
+		msgs, err := h.svc.Store.ListMessages(opts)
 		if err != nil {
 			fail(err)
 			return
@@ -305,6 +346,56 @@ func (h *Handler) callTool(w http.ResponseWriter, req rpcRequest, perms map[stri
 			return
 		}
 		toolResult(w, req.ID, map[string]any{"ok": true}, false)
+	case "list_folders":
+		folders, err := h.svc.Store.ListFolders(intArg("account_id"))
+		if err != nil {
+			fail(err)
+			return
+		}
+		if folders == nil {
+			folders = []*core.Folder{}
+		}
+		toolResult(w, req.ID, map[string]any{"folders": folders}, false)
+	case "mark_starred", "mark_unstarred":
+		if err := h.svc.MarkFlagged(intArg("message_id"), def.Name == "mark_starred"); err != nil {
+			fail(err)
+			return
+		}
+		toolResult(w, req.ID, map[string]any{"ok": true}, false)
+	case "move_message":
+		if err := h.svc.MoveMessage(intArg("message_id"), strArg("folder")); err != nil {
+			fail(err)
+			return
+		}
+		toolResult(w, req.ID, map[string]any{"ok": true, "note": "local message id may have changed; re-list to confirm"}, false)
+	case "delete_message":
+		if err := h.svc.DeleteMessage(intArg("message_id")); err != nil {
+			fail(err)
+			return
+		}
+		toolResult(w, req.ID, map[string]any{"ok": true, "note": "moved to trash, or marked \\Deleted+hidden when the account has no trash folder"}, false)
+	case "archive_message":
+		if err := h.svc.ArchiveMessage(intArg("message_id")); err != nil {
+			fail(err)
+			return
+		}
+		toolResult(w, req.ID, map[string]any{"ok": true}, false)
+	case "purge_message":
+		if err := h.svc.PurgeMessage(intArg("message_id")); err != nil {
+			fail(err)
+			return
+		}
+		toolResult(w, req.ID, map[string]any{"ok": true, "note": "permanently expunged from server"}, false)
+	case "list_attachments":
+		atts, err := h.svc.EnsureAttachments(intArg("message_id"))
+		if err != nil {
+			fail(err)
+			return
+		}
+		if atts == nil {
+			atts = []core.AttachmentMeta{}
+		}
+		toolResult(w, req.ID, map[string]any{"attachments": atts}, false)
 	case "sync_account":
 		if id := intArg("account_id"); id > 0 {
 			if err := h.svc.SyncAccount(id); err != nil {

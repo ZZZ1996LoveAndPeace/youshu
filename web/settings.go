@@ -303,7 +303,7 @@ func (h *Handler) createToken(w http.ResponseWriter, r *http.Request) {
 		name = "mcp"
 	}
 	var perms []string
-	for _, p := range []string{core.PermMailRead, core.PermMailOrganize, core.PermMailSend} {
+	for _, p := range []string{core.PermMailRead, core.PermMailOrganize, core.PermMailSend, core.PermMailPurge} {
 		if r.FormValue("perm_"+strings.ReplaceAll(p, ":", "_")) == "1" {
 			perms = append(perms, p)
 		}
@@ -320,8 +320,11 @@ func (h *Handler) createToken(w http.ResponseWriter, r *http.Request) {
 	for _, p := range perms {
 		has[p] = true
 	}
-	if (has[core.PermMailOrganize] || has[core.PermMailSend]) && !has[core.PermMailRead] {
+	if (has[core.PermMailOrganize] || has[core.PermMailSend] || has[core.PermMailPurge]) && !has[core.PermMailRead] {
 		perms = append([]string{core.PermMailRead}, perms...)
+	}
+	if has[core.PermMailPurge] && !has[core.PermMailOrganize] {
+		perms = append(perms, core.PermMailOrganize)
 	}
 	b := make([]byte, 24)
 	rand.Read(b)

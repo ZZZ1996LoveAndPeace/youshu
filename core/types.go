@@ -9,7 +9,7 @@ import (
 )
 
 // Version is the current YouShu release version.
-const Version = "0.4.0"
+const Version = "0.5.0"
 
 // HistoryRange selects how much history to sync when an account is added.
 type HistoryRange string
@@ -78,25 +78,41 @@ type AccountInput struct {
 }
 
 type Message struct {
-	ID          int64     `json:"id"`
-	AccountID   int64     `json:"account_id"`
-	AccountMail string    `json:"account_email,omitempty"`
-	Folder      string    `json:"folder"`
-	UID         uint32    `json:"uid"`
-	MessageID   string    `json:"message_id,omitempty"`
-	Subject     string    `json:"subject"`
-	From        string    `json:"from"`
-	FromName    string    `json:"from_name,omitempty"`
-	FromEmail   string    `json:"from_email,omitempty"`
-	To          string    `json:"to,omitempty"`
-	Date        time.Time `json:"date"`
-	Snippet     string    `json:"snippet,omitempty"`
-	BodyText    string    `json:"body_text,omitempty"`
-	BodyHTML    string    `json:"body_html,omitempty"`
-	Seen        bool      `json:"seen"`
-	Flagged     bool      `json:"flagged"`
-	HasAttach   bool      `json:"has_attachments"`
-	Size        int       `json:"size"`
+	ID          int64            `json:"id"`
+	AccountID   int64            `json:"account_id"`
+	AccountMail string           `json:"account_email,omitempty"`
+	Folder      string           `json:"folder"`
+	UID         uint32           `json:"uid"`
+	MessageID   string           `json:"message_id,omitempty"`
+	Subject     string           `json:"subject"`
+	From        string           `json:"from"`
+	FromName    string           `json:"from_name,omitempty"`
+	FromEmail   string           `json:"from_email,omitempty"`
+	To          string           `json:"to,omitempty"`
+	Date        time.Time        `json:"date"`
+	Snippet     string           `json:"snippet,omitempty"`
+	BodyText    string           `json:"body_text,omitempty"`
+	BodyHTML    string           `json:"body_html,omitempty"`
+	Seen        bool             `json:"seen"`
+	Flagged     bool             `json:"flagged"`
+	Deleted     bool             `json:"deleted,omitempty"` // \Deleted on server, hidden locally
+	HasAttach   bool             `json:"has_attachments"`
+	Size        int              `json:"size"`
+	Attachments []AttachmentMeta `json:"attachments,omitempty"`
+}
+
+// AttachmentMeta describes one MIME attachment part. The bytes are not
+// stored during sync; they are fetched on demand (BODY.PEEK[part])
+// when the user downloads, then cached on disk.
+type AttachmentMeta struct {
+	ID          int64  `json:"id,omitempty"`
+	MessageID   int64  `json:"message_id,omitempty"`
+	PartID      string `json:"part_id"` // IMAP body section, e.g. "2" or "1.2"
+	Filename    string `json:"filename"`
+	ContentType string `json:"content_type,omitempty"`
+	Size        int    `json:"size"` // decoded size in bytes (best effort)
+	Encoding    string `json:"encoding,omitempty"`
+	Inline      bool   `json:"inline,omitempty"`
 }
 
 // Provider describes a known mail provider's server presets and the

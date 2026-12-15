@@ -92,7 +92,66 @@ func (s *Store) migrate() error {
 	if err := s.migrateV3(); err != nil {
 		return err
 	}
-	return s.migrateV4()
+	if err := s.migrateV4(); err != nil {
+		return err
+	}
+	return s.migrateV5()
+}
+
+// migrateV5 (v0.5.0): organize system — per-account folders with
+// per-folder sync cursors, attachment metadata (bytes fetched on
+// demand), and a local \Deleted marker. Purely additive; the INBOX
+// folder row is seeded from the account cursor so existing mail and
+// sync state carry over untouched.
+func (s *Store) migrateV5() error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS folders(
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+			name TEXT NOT NULL,
+			display_name TEXT NOT NULL DEFAULT '',
+			delimiter TEXT NOT NULL DEFAULT '',
+			flags TEXT NOT NULL DEFAULT '',
+			special_use TEXT NOT NULL DEFAULT '',
+			selectable INTEGER NOT NULL DEFAULT 1,
+			last_uid INTEGER NOT NULL DEFAULT 0,
+			uid_validity INTEGER NOT NULL DEFAULT 0,
+			last_sync_at INTEGER,
+			UNIQUE(account_id, name))`,
+		`CREATE TABLE IF NOT EXISTS attachments(
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+			part_id TEXT NOT NULL,
+			filename TEXT NOT NULL DEFAULT '',
+			content_type TEXT NOT NULL DEFAULT '',
+			size INTEGER NOT NULL DEFAULT 0,
+			encoding TEXT NOT NULL DEFAULT '',
+			inline INTEGER NOT NULL DEFAULT 0,
+			UNIQUE(message_id, part_id))`,
+	}
+	for _, q := range stmts {
+		if _, err := s.db.Exec(q); err != nil {
+			return fmt.Errorf("migrate v5: %w", err)
+		}
+	}
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name='deleted'`).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		if _, err := s.db.Exec(`ALTER TABLE messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("migrate v5: %w", err)
+		}
+	}
+	if v, ok := s.GetSetting("schema_version"); ok && v >= "5" {
+		return nil
+	}
+	// Seed INBOX folder rows from account cursors.
+	if _, err := s.db.Exec(`INSERT OR IGNORE INTO folders(account_id,name,display_name,special_use,last_uid,uid_validity,last_sync_at)
+		SELECT id,'INBOX','INBOX','inbox',last_uid,uid_validity,last_sync_at FROM accounts`); err != nil {
+		return fmt.Errorf("migrate v5 seed: %w", err)
+	}
+	return s.SetSetting("schema_version", "5")
 }
 
 // migrateV4 (v0.4.0): sending — local drafts (shared by UI and MCP for
@@ -477,8 +536,8 @@ func (s *Store) UpsertMessage(m *Message) error {
 	if m.FromName == "" && m.From != "" {
 		m.FromName, m.FromEmail = parseFrom(m.From)
 	}
-	_, err := s.db.Exec(`INSERT INTO messages(account_id,folder,uid,message_id,subject,from_addr,from_name,from_email,to_addr,date,snippet,body_text,body_html,seen,flagged,has_attach,size)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	_, err := s.db.Exec(`INSERT INTO messages(account_id,folder,uid,message_id,subject,from_addr,from_name,from_email,to_addr,date,snippet,body_text,body_html,seen,flagged,deleted,has_attach,size)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(account_id,folder,uid) DO UPDATE SET
 			message_id=excluded.message_id, subject=excluded.subject,
 			from_addr=excluded.from_addr, from_name=excluded.from_name,
@@ -486,10 +545,72 @@ func (s *Store) UpsertMessage(m *Message) error {
 			date=CASE WHEN excluded.date>0 THEN excluded.date ELSE messages.date END,
 			snippet=excluded.snippet, body_text=excluded.body_text,
 			body_html=excluded.body_html, seen=excluded.seen,
-			flagged=excluded.flagged, has_attach=excluded.has_attach, size=excluded.size`,
+			flagged=excluded.flagged, deleted=excluded.deleted,
+			has_attach=excluded.has_attach, size=excluded.size`,
 		m.AccountID, m.Folder, m.UID, m.MessageID, m.Subject, m.From, m.FromName, m.FromEmail, m.To, m.Date.Unix(),
-		m.Snippet, m.BodyText, m.BodyHTML, b2i(m.Seen), b2i(m.Flagged), b2i(m.HasAttach), m.Size)
-	return err
+		m.Snippet, m.BodyText, m.BodyHTML, b2i(m.Seen), b2i(m.Flagged), b2i(m.Deleted), b2i(m.HasAttach), m.Size)
+	if err != nil {
+		return err
+	}
+	if m.Attachments != nil {
+		var id int64
+		if err := s.db.QueryRow(`SELECT id FROM messages WHERE account_id=? AND folder=? AND uid=?`,
+			m.AccountID, m.Folder, m.UID).Scan(&id); err == nil {
+			m.ID = id
+			return s.ReplaceAttachments(id, m.Attachments)
+		}
+	}
+	return nil
+}
+
+// ReplaceAttachments stores attachment metadata for a message,
+// replacing any previous rows (sync re-parse).
+func (s *Store) ReplaceAttachments(messageID int64, atts []AttachmentMeta) error {
+	if _, err := s.db.Exec(`DELETE FROM attachments WHERE message_id=?`, messageID); err != nil {
+		return err
+	}
+	for _, a := range atts {
+		if _, err := s.db.Exec(`INSERT OR REPLACE INTO attachments(message_id,part_id,filename,content_type,size,encoding,inline)
+			VALUES(?,?,?,?,?,?,?)`, messageID, a.PartID, a.Filename, a.ContentType, a.Size, a.Encoding, b2i(a.Inline)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ListAttachments returns attachment metadata for a message.
+func (s *Store) ListAttachments(messageID int64) ([]AttachmentMeta, error) {
+	rows, err := s.db.Query(`SELECT id,message_id,part_id,filename,content_type,size,encoding,inline
+		FROM attachments WHERE message_id=? ORDER BY id`, messageID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AttachmentMeta
+	for rows.Next() {
+		var a AttachmentMeta
+		var inline int
+		if err := rows.Scan(&a.ID, &a.MessageID, &a.PartID, &a.Filename, &a.ContentType, &a.Size, &a.Encoding, &inline); err != nil {
+			return nil, err
+		}
+		a.Inline = inline == 1
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// GetAttachment returns one attachment row (must belong to messageID).
+func (s *Store) GetAttachment(messageID, attachmentID int64) (*AttachmentMeta, error) {
+	var a AttachmentMeta
+	var inline int
+	err := s.db.QueryRow(`SELECT id,message_id,part_id,filename,content_type,size,encoding,inline
+		FROM attachments WHERE message_id=? AND id=?`, messageID, attachmentID).
+		Scan(&a.ID, &a.MessageID, &a.PartID, &a.Filename, &a.ContentType, &a.Size, &a.Encoding, &inline)
+	if err != nil {
+		return nil, err
+	}
+	a.Inline = inline == 1
+	return &a, nil
 }
 
 func b2i(b bool) int {
@@ -500,24 +621,38 @@ func b2i(b bool) int {
 }
 
 type ListOptions struct {
-	AccountID   int64 // 0 = all
-	UnseenOnly  bool
-	FlaggedOnly bool
-	AttachOnly  bool
-	Query       string
-	Limit       int
-	Offset      int
+	AccountID        int64  // 0 = all
+	Folder           string // raw folder name; "" = any (subject to flags below)
+	InboxOnly        bool   // restrict to INBOX (aggregate inbox semantics)
+	ExcludeTrashJunk bool   // hide trash/junk folders (starred/attachment views)
+	UnseenOnly       bool
+	FlaggedOnly      bool
+	AttachOnly       bool
+	Query            string
+	Limit            int
+	Offset           int
 }
 
 func (s *Store) ListMessages(o ListOptions) ([]*Message, error) {
 	if o.Limit <= 0 || o.Limit > 200 {
 		o.Limit = 50
 	}
-	var where []string
+	where := []string{"m.deleted=0"}
 	var args []any
 	if o.AccountID > 0 {
 		where = append(where, "m.account_id=?")
 		args = append(args, o.AccountID)
+	}
+	if o.Folder != "" {
+		where = append(where, "m.folder=?")
+		args = append(args, o.Folder)
+	} else if o.InboxOnly {
+		where = append(where, "m.folder='INBOX'")
+	}
+	if o.ExcludeTrashJunk {
+		where = append(where, `NOT EXISTS (SELECT 1 FROM folders f
+			WHERE f.account_id=m.account_id AND f.name=m.folder
+			AND f.special_use IN ('trash','junk'))`)
 	}
 	if o.UnseenOnly {
 		where = append(where, "m.seen=0")
@@ -566,15 +701,16 @@ func (s *Store) ListMessages(o ListOptions) ([]*Message, error) {
 func (s *Store) GetMessage(id int64) (*Message, error) {
 	var m Message
 	var date int64
-	var seen, flagged, attach int
-	err := s.db.QueryRow(`SELECT m.id,m.account_id,a.email,m.folder,m.uid,m.message_id,m.subject,m.from_addr,m.from_name,m.from_email,m.to_addr,m.date,m.snippet,m.body_text,m.body_html,m.seen,m.flagged,m.has_attach,m.size
+	var seen, flagged, deleted, attach int
+	err := s.db.QueryRow(`SELECT m.id,m.account_id,a.email,m.folder,m.uid,m.message_id,m.subject,m.from_addr,m.from_name,m.from_email,m.to_addr,m.date,m.snippet,m.body_text,m.body_html,m.seen,m.flagged,m.deleted,m.has_attach,m.size
 		FROM messages m JOIN accounts a ON a.id=m.account_id WHERE m.id=?`, id).
-		Scan(&m.ID, &m.AccountID, &m.AccountMail, &m.Folder, &m.UID, &m.MessageID, &m.Subject, &m.From, &m.FromName, &m.FromEmail, &m.To, &date, &m.Snippet, &m.BodyText, &m.BodyHTML, &seen, &flagged, &attach, &m.Size)
+		Scan(&m.ID, &m.AccountID, &m.AccountMail, &m.Folder, &m.UID, &m.MessageID, &m.Subject, &m.From, &m.FromName, &m.FromEmail, &m.To, &date, &m.Snippet, &m.BodyText, &m.BodyHTML, &seen, &flagged, &deleted, &attach, &m.Size)
 	if err != nil {
 		return nil, err
 	}
 	m.Date = time.Unix(date, 0)
-	m.Seen, m.Flagged, m.HasAttach = seen == 1, flagged == 1, attach == 1
+	m.Seen, m.Flagged, m.Deleted, m.HasAttach = seen == 1, flagged == 1, deleted == 1, attach == 1
+	m.Attachments, _ = s.ListAttachments(m.ID)
 	return &m, nil
 }
 
@@ -583,9 +719,35 @@ func (s *Store) SetMessageSeen(id int64, seen bool) error {
 	return err
 }
 
+func (s *Store) SetMessageFlagged(id int64, flagged bool) error {
+	_, err := s.db.Exec(`UPDATE messages SET flagged=? WHERE id=?`, b2i(flagged), id)
+	return err
+}
+
+func (s *Store) SetMessageDeleted(id int64, deleted bool) error {
+	_, err := s.db.Exec(`UPDATE messages SET deleted=? WHERE id=?`, b2i(deleted), id)
+	return err
+}
+
+// DeleteMessageRow removes the local row (attachments cascade).
+// Used after a server-side move/expunge where the destination UID
+// is unknown; the destination folder resync re-creates the row.
+func (s *Store) DeleteMessageRow(id int64) error {
+	_, err := s.db.Exec(`DELETE FROM messages WHERE id=?`, id)
+	return err
+}
+
+// UpdateMessageFolderUID re-homes a local row after a move whose
+// destination UID is known (COPYUID), preserving the local ID.
+func (s *Store) UpdateMessageFolderUID(id int64, folder string, uid uint32) error {
+	_, err := s.db.Exec(`UPDATE messages SET folder=?, uid=?, deleted=0 WHERE id=?`, folder, uid, id)
+	return err
+}
+
+// UnreadCount counts unread INBOX mail (aggregate-inbox semantics).
 func (s *Store) UnreadCount(accountID int64) (int, error) {
 	var n int
-	q := `SELECT COUNT(*) FROM messages WHERE seen=0`
+	q := `SELECT COUNT(*) FROM messages WHERE seen=0 AND deleted=0 AND folder='INBOX'`
 	var err error
 	if accountID > 0 {
 		err = s.db.QueryRow(q+` AND account_id=?`, accountID).Scan(&n)
@@ -595,9 +757,10 @@ func (s *Store) UnreadCount(accountID int64) (int, error) {
 	return n, err
 }
 
-// AccountUnreadCounts returns unread counts keyed by account ID.
+// AccountUnreadCounts returns INBOX unread counts keyed by account ID.
 func (s *Store) AccountUnreadCounts() (map[int64]int, error) {
-	rows, err := s.db.Query(`SELECT account_id, COUNT(*) FROM messages WHERE seen=0 GROUP BY account_id`)
+	rows, err := s.db.Query(`SELECT account_id, COUNT(*) FROM messages
+		WHERE seen=0 AND deleted=0 AND folder='INBOX' GROUP BY account_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -614,24 +777,44 @@ func (s *Store) AccountUnreadCounts() (map[int64]int, error) {
 	return out, rows.Err()
 }
 
-// MessageCounts returns total/unread/flagged/attachment counts, optionally
-// scoped to one account (0 = all).
+// MessageCounts returns nav badge counts: total/unread are INBOX-only,
+// flagged/attachment span folders except trash/junk. Optionally scoped
+// to one account (0 = all).
 func (s *Store) MessageCounts(accountID int64) (total, unread, flagged, attach int, err error) {
-	q := `SELECT COUNT(*), COALESCE(SUM(seen=0),0), COALESCE(SUM(flagged=1),0), COALESCE(SUM(has_attach=1),0) FROM messages`
+	scope := ""
+	var args []any
 	if accountID > 0 {
-		err = s.db.QueryRow(q+` WHERE account_id=?`, accountID).Scan(&total, &unread, &flagged, &attach)
-	} else {
-		err = s.db.QueryRow(q).Scan(&total, &unread, &flagged, &attach)
+		scope = " AND account_id=?"
+		args = append(args, accountID)
 	}
+	notTrashJunk := ` AND NOT EXISTS (SELECT 1 FROM folders f
+		WHERE f.account_id=messages.account_id AND f.name=messages.folder
+		AND f.special_use IN ('trash','junk'))`
+	q := `SELECT
+		COALESCE(SUM(folder='INBOX'),0),
+		COALESCE(SUM(folder='INBOX' AND seen=0),0),
+		(SELECT COUNT(*) FROM messages WHERE flagged=1 AND deleted=0` + notTrashJunk + scope + `),
+		(SELECT COUNT(*) FROM messages WHERE has_attach=1 AND deleted=0` + notTrashJunk + scope + `)
+		FROM messages WHERE deleted=0` + scope
+	// args order: flagged scope, attach scope, outer scope
+	var full []any
+	full = append(full, args...)
+	full = append(full, args...)
+	full = append(full, args...)
+	err = s.db.QueryRow(q, full...).Scan(&total, &unread, &flagged, &attach)
 	return
 }
 
 // --- MCP tokens ---
 //
 // Permissions are fine-grained strings stored comma-separated:
-//   mail:read     list/search/read messages
-//   mail:organize mark read/unread, trigger sync
-//   mail:send     send/draft (high risk; tools land with sending)
+//   mail:read     list/search/read messages, folders, attachments
+//   mail:organize mark read/unread/star, move/archive/delete-to-trash,
+//                 trigger sync, create drafts
+//   mail:send     send/draft direct sending (high risk)
+//   mail:purge    permanently expunge mail (irreversible, high risk;
+//                 deliberately NOT implied by mail:send or legacy
+//                 scopes, so existing tokens never gain it silently)
 // Legacy tokens (pre-v0.3) have empty permissions and a scope of
 // read/organize/send; their effective permissions derive from scope.
 
@@ -639,6 +822,7 @@ const (
 	PermMailRead     = "mail:read"
 	PermMailOrganize = "mail:organize"
 	PermMailSend     = "mail:send"
+	PermMailPurge    = "mail:purge"
 )
 
 // ScopePermissions maps a legacy scope to its permission set.
@@ -650,6 +834,8 @@ func ScopePermissions(scope string) []string {
 		return []string{PermMailRead, PermMailOrganize}
 	case "send":
 		return []string{PermMailRead, PermMailOrganize, PermMailSend}
+	case "purge":
+		return []string{PermMailRead, PermMailOrganize, PermMailSend, PermMailPurge}
 	}
 	return nil
 }
@@ -662,6 +848,8 @@ func PermissionsScope(perms []string) string {
 		has[p] = true
 	}
 	switch {
+	case has[PermMailPurge]:
+		return "purge"
 	case has[PermMailSend]:
 		return "send"
 	case has[PermMailOrganize]:

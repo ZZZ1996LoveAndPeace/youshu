@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/youshu/youshu/core"
 )
@@ -70,6 +71,10 @@ func (h *Handler) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/", h.guard(h.inbox))
 	mux.HandleFunc("/message", h.guard(h.inbox))
 	mux.HandleFunc("/mark", h.guard(h.mark))
+	mux.HandleFunc("/star", h.guard(h.star))
+	mux.HandleFunc("/batch", h.guard(h.batch))
+	mux.HandleFunc("/organize", h.guard(h.organize))
+	mux.HandleFunc("/attachment", h.guard(h.attachment))
 	// Compose / drafts / sent.
 	mux.HandleFunc("/compose", h.guard(h.composePage))
 	mux.HandleFunc("/compose/save", h.guard(h.composeSave))
@@ -179,11 +184,20 @@ func (h *Handler) navData() map[string]any {
 	acctUnread, _ := h.svc.Store.AccountUnreadCounts()
 	total, unread, flagged, attach, _ := h.svc.Store.MessageCounts(0)
 	draftCount, _ := h.svc.Store.DraftCount()
+	foldersByAccount := map[int64][]*core.Folder{}
+	if folders, err := h.svc.Store.ListFolders(0); err == nil {
+		for _, f := range folders {
+			if f.Selectable {
+				foldersByAccount[f.AccountID] = append(foldersByAccount[f.AccountID], f)
+			}
+		}
+	}
 	return map[string]any{
 		"Accounts": accounts, "AcctUnread": acctUnread,
-		"Counts":     counts{total, unread, flagged, attach},
-		"DraftCount": draftCount,
-		"View":       "all", "AccountID": int64(0), "Page": "",
+		"Counts":           counts{total, unread, flagged, attach},
+		"DraftCount":       draftCount,
+		"FoldersByAccount": foldersByAccount,
+		"View":             "all", "AccountID": int64(0), "Folder": "", "Page": "",
 	}
 }
 
@@ -194,6 +208,7 @@ func (h *Handler) inbox(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	accountID, _ := strconv.ParseInt(q.Get("account"), 10, 64)
+	folder := q.Get("folder")
 	view := q.Get("view")
 	if q.Get("unseen") == "1" { // v0.1 link compat
 		view = "unseen"
@@ -203,20 +218,48 @@ func (h *Handler) inbox(w http.ResponseWriter, r *http.Request) {
 	default:
 		view = "all"
 	}
+	if folder != "" && accountID == 0 {
+		folder = "" // folder view is always per-account
+	}
 	page, _ := strconv.Atoi(q.Get("page"))
 	if page < 1 {
 		page = 1
 	}
 	pageSize := h.loadPrefs().PageSize
-	msgs, err := h.svc.Store.ListMessages(core.ListOptions{
+	opts := core.ListOptions{
 		AccountID:   accountID,
-		UnseenOnly:  view == "unseen",
-		FlaggedOnly: view == "flagged",
-		AttachOnly:  view == "attach",
+		UnseenOnly:  view == "unseen" && folder == "",
+		FlaggedOnly: view == "flagged" && folder == "",
+		AttachOnly:  view == "attach" && folder == "",
 		Query:       q.Get("q"),
 		Limit:       pageSize + 1,
 		Offset:      (page - 1) * pageSize,
-	})
+	}
+	if folder != "" {
+		opts.Folder = folder
+		// User folders sync on demand; trigger a background sync
+		// when never synced or stale beyond the account interval.
+		if f, err := h.svc.Store.GetFolder(accountID, folder); err == nil && !f.AutoSync() {
+			stale := f.LastSyncAt == nil
+			if !stale {
+				if acct, err := h.svc.Store.GetAccount(accountID); err == nil {
+					interval := acct.SyncIntervalMin
+					if interval <= 0 {
+						interval = 5
+					}
+					stale = time.Since(*f.LastSyncAt) > time.Duration(interval)*time.Minute
+				}
+			}
+			if stale {
+				go h.svc.SyncFolder(accountID, folder)
+			}
+		}
+	} else if view == "flagged" || view == "attach" {
+		opts.ExcludeTrashJunk = true
+	} else {
+		opts.InboxOnly = true
+	}
+	msgs, err := h.svc.Store.ListMessages(opts)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
@@ -229,13 +272,45 @@ func (h *Handler) inbox(w http.ResponseWriter, r *http.Request) {
 	data := h.navData()
 	data["Messages"] = msgs
 	data["AccountID"] = accountID
+	data["Folder"] = folder
 	data["Query"] = q.Get("q")
 	data["View"] = view
 	data["PageNum"] = page
+	data["Error"] = q.Get("err")
+	data["OK"] = q.Get("ok")
 
+	mkURL := func(p int, withID int64) string {
+		v := url.Values{}
+		if accountID > 0 {
+			v.Set("account", strconv.FormatInt(accountID, 10))
+		}
+		if folder != "" {
+			v.Set("folder", folder)
+		}
+		if q.Get("q") != "" {
+			v.Set("q", q.Get("q"))
+		}
+		if folder == "" {
+			v.Set("view", view)
+		}
+		if p > 1 {
+			v.Set("page", strconv.Itoa(p))
+		}
+		if withID > 0 {
+			v.Set("id", strconv.FormatInt(withID, 10))
+		}
+		if len(v) == 0 {
+			return "/"
+		}
+		return "/?" + v.Encode()
+	}
+	// BaseURL keeps current scope; templates append view=/id= params.
 	base := url.Values{}
 	if accountID > 0 {
 		base.Set("account", strconv.FormatInt(accountID, 10))
+	}
+	if folder != "" {
+		base.Set("folder", folder)
 	}
 	if q.Get("q") != "" {
 		base.Set("q", q.Get("q"))
@@ -248,29 +323,24 @@ func (h *Handler) inbox(w http.ResponseWriter, r *http.Request) {
 		baseURL += base.Encode() + "&"
 	}
 	data["BaseURL"] = baseURL
-	pageURL := func(p int) string {
-		v := url.Values{}
-		if accountID > 0 {
-			v.Set("account", strconv.FormatInt(accountID, 10))
-		}
-		if q.Get("q") != "" {
-			v.Set("q", q.Get("q"))
-		}
-		v.Set("view", view)
-		if p > 1 {
-			v.Set("page", strconv.Itoa(p))
-		}
-		return "/?" + v.Encode()
-	}
+	data["ListURL"] = mkURL(page, 0)
 	if page > 1 {
-		data["PrevURL"] = pageURL(page - 1)
+		data["PrevURL"] = mkURL(page-1, 0)
 	}
 	if hasNext {
-		data["NextURL"] = pageURL(page + 1)
+		data["NextURL"] = mkURL(page+1, 0)
 	}
 
 	title := "聚合收件箱"
-	if accountID > 0 {
+	isTrash := false
+	if folder != "" {
+		title = core.DecodeMailboxName(folder)
+		if f, err := h.svc.Store.GetFolder(accountID, folder); err == nil {
+			title = f.Label()
+			isTrash = f.SpecialUse == core.FolderTrash
+			data["FolderInfo"] = f
+		}
+	} else if accountID > 0 {
 		for _, a := range data["Accounts"].([]*core.Account) {
 			if a.ID == accountID {
 				title = a.Email
@@ -287,6 +357,7 @@ func (h *Handler) inbox(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	data["Title"] = title
+	data["IsTrash"] = isTrash
 
 	// Selected message for the reading pane.
 	if id, _ := strconv.ParseInt(q.Get("id"), 10, 64); id > 0 {
@@ -299,11 +370,11 @@ func (h *Handler) inbox(w http.ResponseWriter, r *http.Request) {
 				_ = h.svc.MarkSeen(id, true)
 				if err := h.svc.Store.SetMessageSeen(id, true); err == nil {
 					m.Seen = true
-					if c, ok := data["Counts"].(counts); ok && c.Unread > 0 {
+					if c, ok := data["Counts"].(counts); ok && c.Unread > 0 && m.Folder == "INBOX" {
 						c.Unread--
 						data["Counts"] = c
 					}
-					if au, ok := data["AcctUnread"].(map[int64]int); ok && au[m.AccountID] > 0 {
+					if au, ok := data["AcctUnread"].(map[int64]int); ok && au[m.AccountID] > 0 && m.Folder == "INBOX" {
 						au[m.AccountID]--
 					}
 					for _, lm := range msgs {
@@ -313,17 +384,20 @@ func (h *Handler) inbox(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 			}
+			if m.HasAttach && len(m.Attachments) == 0 {
+				// Pre-v0.5 mail: backfill attachment metadata once.
+				if atts, err := h.svc.EnsureAttachments(id); err == nil {
+					m.Attachments = atts
+				}
+			}
 			data["M"] = m
-			self := url.Values{}
-			if accountID > 0 {
-				self.Set("account", strconv.FormatInt(accountID, 10))
+			data["SelfURL"] = mkURL(page, id)
+			if f, err := h.svc.Store.GetFolder(m.AccountID, m.Folder); err == nil {
+				data["MInTrash"] = f.SpecialUse == core.FolderTrash
+				data["MFolderLabel"] = f.Label()
+			} else {
+				data["MFolderLabel"] = core.DecodeMailboxName(m.Folder)
 			}
-			if q.Get("q") != "" {
-				self.Set("q", q.Get("q"))
-			}
-			self.Set("view", view)
-			self.Set("id", strconv.FormatInt(id, 10))
-			data["SelfURL"] = "/?" + self.Encode()
 		}
 	}
 	h.render(w, "inbox", data)
@@ -348,3 +422,135 @@ func (h *Handler) mark(w http.ResponseWriter, r *http.Request) {
 }
 
 var _ = fmt.Sprintf
+
+// backURL validates a local redirect target from a form.
+func backURL(r *http.Request) string {
+	back := r.FormValue("back")
+	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") {
+		return "/"
+	}
+	return back
+}
+
+// withFlash appends an ok/err flash message to a local URL.
+func withFlash(back, key, msg string) string {
+	sep := "?"
+	if strings.Contains(back, "?") {
+		sep = "&"
+	}
+	return back + sep + key + "=" + url.QueryEscape(msg)
+}
+
+func (h *Handler) star(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", 405)
+		return
+	}
+	id, _ := strconv.ParseInt(r.FormValue("id"), 10, 64)
+	m, err := h.svc.Store.GetMessage(id)
+	if err != nil {
+		http.Redirect(w, r, withFlash(backURL(r), "err", "邮件不存在"), http.StatusSeeOther)
+		return
+	}
+	if err := h.svc.MarkFlagged(id, !m.Flagged); err != nil {
+		http.Redirect(w, r, withFlash(backURL(r), "err", "星标同步失败: "+err.Error()), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, backURL(r), http.StatusSeeOther)
+}
+
+// organize handles single-message move/delete/archive/purge from the
+// reading pane.
+func (h *Handler) organize(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", 405)
+		return
+	}
+	id, _ := strconv.ParseInt(r.FormValue("id"), 10, 64)
+	op := r.FormValue("op")
+	var err error
+	var okMsg string
+	switch op {
+	case "move":
+		err = h.svc.MoveMessage(id, r.FormValue("dest"))
+		okMsg = "已移动"
+	case "delete":
+		err = h.svc.DeleteMessage(id)
+		okMsg = "已删除（移到回收站；无回收站的账号为服务器标记删除并本地隐藏）"
+	case "archive":
+		err = h.svc.ArchiveMessage(id)
+		okMsg = "已归档"
+	case "purge":
+		err = h.svc.PurgeMessage(id)
+		okMsg = "已彻底删除"
+	default:
+		err = fmt.Errorf("未知操作")
+	}
+	// After move/delete/archive/purge the message leaves this list;
+	// return to the list URL (back without id).
+	back := backURL(r)
+	if u, perr := url.Parse(back); perr == nil {
+		qq := u.Query()
+		qq.Del("id")
+		u.RawQuery = qq.Encode()
+		back = u.String()
+	}
+	if err != nil {
+		http.Redirect(w, r, withFlash(back, "err", err.Error()), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, withFlash(back, "ok", okMsg), http.StatusSeeOther)
+}
+
+// batch applies a bulk action to checked messages.
+func (h *Handler) batch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", 405)
+		return
+	}
+	r.ParseForm()
+	var ids []int64
+	for _, v := range r.Form["ids"] {
+		if id, err := strconv.ParseInt(v, 10, 64); err == nil && id > 0 {
+			ids = append(ids, id)
+		}
+	}
+	back := backURL(r)
+	if len(ids) == 0 {
+		http.Redirect(w, r, withFlash(back, "err", "先勾选要操作的邮件"), http.StatusSeeOther)
+		return
+	}
+	op := r.FormValue("op")
+	res := h.svc.BatchOrganize(ids, op, r.FormValue("dest"))
+	msg := fmt.Sprintf("批量操作完成：成功 %d 封", res.OK)
+	if res.Failed > 0 {
+		msg += fmt.Sprintf("，失败 %d 封（%s）", res.Failed, res.FirstError())
+	}
+	if res.Note != "" {
+		msg += "。" + res.Note
+	}
+	key := "ok"
+	if res.Failed > 0 && res.OK == 0 {
+		key = "err"
+	}
+	http.Redirect(w, r, withFlash(back, key, msg), http.StatusSeeOther)
+}
+
+// attachment downloads one attachment (fetched on demand, cached).
+func (h *Handler) attachment(w http.ResponseWriter, r *http.Request) {
+	msgID, _ := strconv.ParseInt(r.URL.Query().Get("message"), 10, 64)
+	attID, _ := strconv.ParseInt(r.URL.Query().Get("att"), 10, 64)
+	filename, contentType, data, err := h.svc.DownloadAttachment(msgID, attID)
+	if err != nil {
+		http.Error(w, "附件下载失败: "+err.Error(), 502)
+		return
+	}
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Disposition",
+		"attachment; filename*=UTF-8''"+url.PathEscape(filename))
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.Write(data)
+}

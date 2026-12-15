@@ -113,6 +113,8 @@ func parseMailDate(s string) time.Time {
 	return time.Time{}
 }
 
+var encodedWordRe = regexp.MustCompile(`=\?[^?]+\?[BbQq]\?[^?]*\?=`)
+
 var addrRe = regexp.MustCompile(`<([^<>\s]+@[^<>\s]+)>`)
 
 // parseFrom splits a decoded From header into display name and address.
@@ -161,8 +163,11 @@ func ParseMessage(raw []byte) (*Message, error) {
 	}
 	m.Date = parseMailDate(msg.Header.Get("Date"))
 	var textParts, htmlParts []string
-	var walk func(h mail.Header, body io.Reader) error
-	walk = func(h mail.Header, body io.Reader) error {
+	// walk traverses the MIME tree numbering parts the IMAP way
+	// (BODYSTRUCTURE sections): children of a multipart at section s
+	// are s.1, s.2, ...; top-level children are 1, 2, ...
+	var walk func(h mail.Header, body io.Reader, section string) error
+	walk = func(h mail.Header, body io.Reader, section string) error {
 		ct := h.Get("Content-Type")
 		mediaType, params, _ := mime.ParseMediaType(ct)
 		if mediaType == "" {
@@ -170,7 +175,7 @@ func ParseMessage(raw []byte) (*Message, error) {
 		}
 		if strings.HasPrefix(mediaType, "multipart/") {
 			mr := multipart.NewReader(body, params["boundary"])
-			for {
+			for i := 1; ; i++ {
 				part, err := mr.NextPart()
 				if err == io.EOF {
 					break
@@ -178,7 +183,11 @@ func ParseMessage(raw []byte) (*Message, error) {
 				if err != nil {
 					return nil // tolerate broken parts
 				}
-				walk(mail.Header(part.Header), part)
+				child := itoaPart(i)
+				if section != "" {
+					child = section + "." + child
+				}
+				walk(mail.Header(part.Header), part, child)
 			}
 			return nil
 		}
@@ -186,9 +195,27 @@ func ParseMessage(raw []byte) (*Message, error) {
 		if err != nil {
 			return nil
 		}
-		disp := h.Get("Content-Disposition")
-		if strings.HasPrefix(disp, "attachment") || params["name"] != "" && mediaType != "text/plain" && mediaType != "text/html" {
+		disp, dispParams, _ := mime.ParseMediaType(h.Get("Content-Disposition"))
+		filename := attachmentFilename(dispParams, params)
+		isText := mediaType == "text/plain" || mediaType == "text/html"
+		if disp == "attachment" || (filename != "" && !isText) || !isText {
+			// Non-text leaf (or explicit attachment): record metadata
+			// only; bytes are fetched on demand at download time.
+			if section == "" {
+				section = "1"
+			}
+			if filename == "" {
+				filename = defaultAttachName(mediaType)
+			}
 			m.HasAttach = true
+			m.Attachments = append(m.Attachments, AttachmentMeta{
+				PartID:      section,
+				Filename:    filename,
+				ContentType: mediaType,
+				Size:        len(data),
+				Encoding:    strings.ToLower(h.Get("Content-Transfer-Encoding")),
+				Inline:      disp == "inline",
+			})
 			return nil
 		}
 		text := decodeCharset(data, params["charset"])
@@ -197,12 +224,10 @@ func ParseMessage(raw []byte) (*Message, error) {
 			textParts = append(textParts, text)
 		case "text/html":
 			htmlParts = append(htmlParts, text)
-		default:
-			m.HasAttach = true
 		}
 		return nil
 	}
-	walk(msg.Header, msg.Body)
+	walk(msg.Header, msg.Body, "")
 	m.BodyText = strings.TrimSpace(strings.Join(textParts, "\n"))
 	m.BodyHTML = strings.Join(htmlParts, "\n")
 	if m.BodyText == "" && m.BodyHTML != "" {
@@ -210,6 +235,126 @@ func ParseMessage(raw []byte) (*Message, error) {
 	}
 	m.Snippet = MakeSnippet(m.BodyText, m.BodyHTML)
 	return m, nil
+}
+
+func itoaPart(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	s := ""
+	for n > 0 {
+		s = string(rune('0'+n%10)) + s
+		n /= 10
+	}
+	return s
+}
+
+// attachmentFilename extracts and decodes a filename from
+// Content-Disposition / Content-Type params (encoded-words and raw
+// GBK bytes from CN senders included).
+func attachmentFilename(dispParams, ctParams map[string]string) string {
+	name := dispParams["filename"]
+	if name == "" {
+		name = ctParams["name"]
+	}
+	name = strings.Trim(name, `"`)
+	// Encoded-word may cover only part of the filename
+	// (e.g. "=?UTF-8?B?...?=.png"); decode each word in place.
+	name = encodedWordRe.ReplaceAllStringFunc(name, func(w string) string {
+		if dec, err := headerDecoder.DecodeHeader(w); err == nil {
+			return dec
+		}
+		return w
+	})
+	name = decodeHeader(name)
+	// Strip any path components a sender may have included.
+	name = strings.ReplaceAll(name, "\\", "/")
+	if i := strings.LastIndex(name, "/"); i >= 0 {
+		name = name[i+1:]
+	}
+	return strings.TrimSpace(name)
+}
+
+func defaultAttachName(mediaType string) string {
+	ext := ""
+	switch mediaType {
+	case "application/pdf":
+		ext = ".pdf"
+	case "image/jpeg":
+		ext = ".jpg"
+	case "image/png":
+		ext = ".png"
+	case "image/gif":
+		ext = ".gif"
+	case "application/zip":
+		ext = ".zip"
+	case "message/rfc822":
+		ext = ".eml"
+	}
+	return "附件" + ext
+}
+
+// ExtractAttachmentData pulls one attachment's decoded bytes out of a
+// raw RFC822 message by IMAP section id. Used as a fallback when a
+// server refuses BODY.PEEK[part] fetches.
+func ExtractAttachmentData(raw []byte, partID string) ([]byte, error) {
+	msg, err := mail.ReadMessage(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	var found []byte
+	var walk func(h mail.Header, body io.Reader, section string)
+	walk = func(h mail.Header, body io.Reader, section string) {
+		if found != nil {
+			io.Copy(io.Discard, body)
+			return
+		}
+		mediaType, params, _ := mime.ParseMediaType(h.Get("Content-Type"))
+		if strings.HasPrefix(mediaType, "multipart/") {
+			mr := multipart.NewReader(body, params["boundary"])
+			for i := 1; ; i++ {
+				part, err := mr.NextPart()
+				if err != nil {
+					return
+				}
+				child := itoaPart(i)
+				if section != "" {
+					child = section + "." + child
+				}
+				walk(mail.Header(part.Header), part, child)
+			}
+		}
+		sec := section
+		if sec == "" {
+			sec = "1"
+		}
+		data, _ := io.ReadAll(decodeTransfer(h, body))
+		if sec == partID {
+			found = data
+		}
+	}
+	walk(msg.Header, msg.Body, "")
+	if found == nil {
+		return nil, errAttachmentNotFound
+	}
+	return found, nil
+}
+
+var errAttachmentNotFound = &attachmentError{"attachment part not found in message"}
+
+type attachmentError struct{ s string }
+
+func (e *attachmentError) Error() string { return e.s }
+
+// DecodeTransferBytes decodes a raw MIME part body fetched via
+// BODY.PEEK[part] (servers return it transfer-encoded).
+func DecodeTransferBytes(data []byte, encoding string) []byte {
+	h := mail.Header{"Content-Transfer-Encoding": {encoding}}
+	out, err := io.ReadAll(decodeTransfer(h, bytes.NewReader(data)))
+	if err != nil {
+		return data
+	}
+	return out
 }
 
 func decodeTransfer(h mail.Header, body io.Reader) io.Reader {

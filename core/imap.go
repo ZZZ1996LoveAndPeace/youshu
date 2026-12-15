@@ -24,6 +24,27 @@ type IMAPClient struct {
 	conn net.Conn
 	r    *bufio.Reader
 	tag  int
+	caps map[string]bool
+}
+
+// HasCap reports a server capability (from greeting / CAPABILITY).
+func (c *IMAPClient) HasCap(cap string) bool { return c.caps[strings.ToUpper(cap)] }
+
+func (c *IMAPClient) noteCaps(line string) {
+	i := strings.Index(line, "[CAPABILITY ")
+	if i < 0 {
+		return
+	}
+	rest := line[i+len("[CAPABILITY "):]
+	if j := strings.Index(rest, "]"); j >= 0 {
+		rest = rest[:j]
+	}
+	if c.caps == nil {
+		c.caps = map[string]bool{}
+	}
+	for _, f := range strings.Fields(rest) {
+		c.caps[strings.ToUpper(f)] = true
+	}
 }
 
 func DialIMAP(host string, port int) (*IMAPClient, error) {
@@ -45,6 +66,7 @@ func DialIMAP(host string, port int) (*IMAPClient, error) {
 		conn.Close()
 		return nil, fmt.Errorf("unexpected greeting: %s", strings.TrimSpace(line))
 	}
+	c.noteCaps(line)
 	return c, nil
 }
 
@@ -93,10 +115,12 @@ func (c *IMAPClient) cmd(format string, args ...any) (untagged []string, err err
 			untagged = append(untagged, strings.TrimRight(l, "\r\n")+"\x00"+string(buf)+"\x00"+rest)
 			continue
 		}
+		c.noteCaps(l)
 		if strings.HasPrefix(l, tag+" ") {
 			status := strings.Fields(l)
 			if len(status) >= 2 && status[1] == "OK" {
-				return untagged, nil
+				// Keep the tagged line last: COPYUID etc. live there.
+				return append(untagged, l), nil
 			}
 			return untagged, fmt.Errorf("imap %s", strings.TrimSpace(strings.TrimPrefix(l, tag+" ")))
 		}
@@ -127,6 +151,19 @@ func (c *IMAPClient) Login(email, authCode string) error {
 	}
 	// RFC 2971 ID — required by NetEase, harmless elsewhere; ignore errors.
 	c.cmd(`ID ("name" "YouShu" "version" %s "vendor" "YouShu")`, quote(Version))
+	// Refresh capabilities post-login (MOVE / UIDPLUS gate organize ops).
+	if lines, err := c.cmd("CAPABILITY"); err == nil {
+		for _, l := range lines {
+			if strings.HasPrefix(l, "* CAPABILITY") {
+				if c.caps == nil {
+					c.caps = map[string]bool{}
+				}
+				for _, f := range strings.Fields(strings.TrimPrefix(l, "* CAPABILITY")) {
+					c.caps[strings.ToUpper(f)] = true
+				}
+			}
+		}
+	}
 	return nil
 }
 
@@ -232,9 +269,18 @@ func (c *IMAPClient) UIDFetch(uids []uint32) ([]FetchedMessage, error) {
 	return out, nil
 }
 
-// UIDFetchFlags returns uid -> seen for flag reconciliation.
-func (c *IMAPClient) UIDFetchFlags(uids []uint32) (map[uint32]bool, error) {
-	out := map[uint32]bool{}
+// MessageFlags is the reconciled flag state of one message.
+type MessageFlags struct {
+	Seen    bool
+	Flagged bool
+	Deleted bool
+}
+
+// UIDFetchFlags returns uid -> flags for flag reconciliation.
+// UIDs absent from the result no longer exist in the folder
+// (expunged or moved away by another client).
+func (c *IMAPClient) UIDFetchFlags(uids []uint32) (map[uint32]MessageFlags, error) {
+	out := map[uint32]MessageFlags{}
 	if len(uids) == 0 {
 		return out, nil
 	}
@@ -251,31 +297,168 @@ func (c *IMAPClient) UIDFetchFlags(uids []uint32) (map[uint32]bool, error) {
 			fmt.Sscanf(l[i:], "UID %d", &uid)
 		}
 		if uid > 0 {
-			out[uid] = strings.Contains(l, `\Seen`)
+			out[uid] = MessageFlags{
+				Seen:    strings.Contains(l, `\Seen`),
+				Flagged: strings.Contains(l, `\Flagged`),
+				Deleted: strings.Contains(l, `\Deleted`),
+			}
 		}
 	}
 	return out, nil
 }
 
-func (c *IMAPClient) UIDStoreSeen(uid uint32, seen bool) error {
-	op := "-FLAGS"
-	if seen {
-		op = "+FLAGS"
+// UIDStoreFlags adds/removes one flag (e.g. \Seen, \Flagged, \Deleted)
+// for a set of UIDs in the selected folder.
+func (c *IMAPClient) UIDStoreFlags(uids []uint32, flag string, add bool) error {
+	if len(uids) == 0 {
+		return nil
 	}
-	_, err := c.cmd(`UID STORE %d %s (\Seen)`, uid, op)
+	op := "-FLAGS.SILENT"
+	if add {
+		op = "+FLAGS.SILENT"
+	}
+	_, err := c.cmd(`UID STORE %s %s (%s)`, uidSet(uids), op, flag)
+	if err != nil {
+		// Some servers reject .SILENT; retry plain.
+		op = strings.TrimSuffix(op, ".SILENT")
+		_, err = c.cmd(`UID STORE %s %s (%s)`, uidSet(uids), op, flag)
+	}
 	return err
 }
 
-// ListFolders returns mailbox names with their flags (for finding the
-// \Sent special-use folder).
-func (c *IMAPClient) ListFolders() (map[string]string, error) {
+func (c *IMAPClient) UIDStoreSeen(uid uint32, seen bool) error {
+	return c.UIDStoreFlags([]uint32{uid}, `\Seen`, seen)
+}
+
+// parseCopyUID extracts old->new UID mapping from a tagged
+// "OK [COPYUID <validity> <src-set> <dst-set>]" response.
+func parseCopyUID(lines []string) map[uint32]uint32 {
+	for _, l := range lines {
+		i := strings.Index(l, "[COPYUID ")
+		if i < 0 {
+			continue
+		}
+		rest := l[i+len("[COPYUID "):]
+		if j := strings.Index(rest, "]"); j >= 0 {
+			rest = rest[:j]
+		}
+		fields := strings.Fields(rest)
+		if len(fields) != 3 {
+			continue
+		}
+		src := expandUIDSet(fields[1])
+		dst := expandUIDSet(fields[2])
+		if len(src) == 0 || len(src) != len(dst) {
+			continue
+		}
+		out := map[uint32]uint32{}
+		for k := range src {
+			out[src[k]] = dst[k]
+		}
+		return out
+	}
+	return nil
+}
+
+func expandUIDSet(s string) []uint32 {
+	var out []uint32
+	for _, part := range strings.Split(s, ",") {
+		if i := strings.Index(part, ":"); i >= 0 {
+			a, err1 := strconv.ParseUint(part[:i], 10, 32)
+			b, err2 := strconv.ParseUint(part[i+1:], 10, 32)
+			if err1 != nil || err2 != nil {
+				return nil
+			}
+			if a > b {
+				a, b = b, a
+			}
+			for u := a; u <= b; u++ {
+				out = append(out, uint32(u))
+			}
+		} else if n, err := strconv.ParseUint(part, 10, 32); err == nil {
+			out = append(out, uint32(n))
+		} else {
+			return nil
+		}
+	}
+	return out
+}
+
+// UIDMove moves messages to dest (RFC 6851). Returns old->new UID
+// mapping when the server reports COPYUID (may be nil).
+func (c *IMAPClient) UIDMove(uids []uint32, dest string) (map[uint32]uint32, error) {
+	lines, err := c.cmd("UID MOVE %s %s", uidSet(uids), quote(dest))
+	if err != nil {
+		return nil, err
+	}
+	return parseCopyUID(lines), nil
+}
+
+// UIDCopy copies messages to dest; returns old->new UID mapping.
+func (c *IMAPClient) UIDCopy(uids []uint32, dest string) (map[uint32]uint32, error) {
+	lines, err := c.cmd("UID COPY %s %s", uidSet(uids), quote(dest))
+	if err != nil {
+		return nil, err
+	}
+	return parseCopyUID(lines), nil
+}
+
+// UIDExpunge permanently removes the given \Deleted messages
+// (UIDPLUS). Falls back to plain EXPUNGE, which removes every
+// \Deleted message in the selected folder.
+func (c *IMAPClient) UIDExpunge(uids []uint32) error {
+	if c.HasCap("UIDPLUS") {
+		_, err := c.cmd("UID EXPUNGE %s", uidSet(uids))
+		return err
+	}
+	_, err := c.cmd("EXPUNGE")
+	return err
+}
+
+// CreateFolder creates a mailbox (raw/modified-UTF7 name).
+func (c *IMAPClient) CreateFolder(name string) error {
+	_, err := c.cmd("CREATE %s", quote(name))
+	return err
+}
+
+// UIDFetchPart fetches one body section (attachment) without setting
+// \Seen. The returned bytes are still transfer-encoded.
+func (c *IMAPClient) UIDFetchPart(uid uint32, part string) ([]byte, error) {
+	lines, err := c.cmd("UID FETCH %d (BODY.PEEK[%s])", uid, part)
+	if err != nil {
+		return nil, err
+	}
+	for _, l := range lines {
+		if !strings.Contains(l, " FETCH ") {
+			continue
+		}
+		parts := strings.Split(l, "\x00")
+		if len(parts) >= 2 {
+			return []byte(parts[1]), nil
+		}
+	}
+	return nil, fmt.Errorf("part %s not returned by server", part)
+}
+
+// FolderInfo is one LIST result entry.
+type FolderInfo struct {
+	Name      string // raw IMAP name (modified UTF-7)
+	Delimiter string
+	Flags     string
+}
+
+// ListFolderInfos returns all mailboxes with delimiter and flags.
+func (c *IMAPClient) ListFolderInfos() ([]FolderInfo, error) {
 	lines, err := c.cmd(`LIST "" "*"`)
 	if err != nil {
 		return nil, err
 	}
-	out := map[string]string{}
+	var out []FolderInfo
 	for _, l := range lines {
 		// * LIST (\HasNoChildren \Sent) "/" "Sent Messages"
+		if !strings.HasPrefix(l, "* LIST ") {
+			continue
+		}
 		i := strings.Index(l, "(")
 		j := strings.Index(l, ")")
 		if i < 0 || j < 0 {
@@ -283,21 +466,78 @@ func (c *IMAPClient) ListFolders() (map[string]string, error) {
 		}
 		flags := l[i+1 : j]
 		rest := strings.TrimSpace(l[j+1:])
-		// rest: "<delim>" "<name>"  (delim may be NIL)
-		fields := strings.Fields(rest)
-		if len(fields) == 0 {
+		// rest: "<delim>" "<name>"  (delim may be NIL; name may be
+		// an atom or a literal already inlined by cmd).
+		delim, name := parseListRest(rest)
+		if name != "" {
+			out = append(out, FolderInfo{Name: name, Delimiter: delim, Flags: flags})
+		}
+	}
+	return out, nil
+}
+
+// parseListRest splits the part after the flags list into delimiter
+// and mailbox name, handling quoted strings with escapes/spaces.
+func parseListRest(rest string) (delim, name string) {
+	// Literal-inlined name: ... {n}\x00<name>\x00
+	if k := strings.Index(rest, "\x00"); k >= 0 {
+		parts := strings.Split(rest, "\x00")
+		if len(parts) >= 2 {
+			name = parts[1]
+		}
+		rest = rest[:k]
+	}
+	var quoted []string
+	for i := 0; i < len(rest); i++ {
+		if rest[i] != '"' {
 			continue
 		}
-		name := strings.Trim(fields[len(fields)-1], `"`)
-		// Quoted name containing spaces: take last quoted string.
-		if k := strings.LastIndex(rest, `"`); k > 0 {
-			if k2 := strings.LastIndex(rest[:k], `"`); k2 >= 0 {
-				name = rest[k2+1 : k]
+		var b strings.Builder
+		for i++; i < len(rest); i++ {
+			if rest[i] == '\\' && i+1 < len(rest) {
+				i++
+				b.WriteByte(rest[i])
+				continue
 			}
+			if rest[i] == '"' {
+				break
+			}
+			b.WriteByte(rest[i])
 		}
-		if name != "" {
-			out[name] = flags
+		quoted = append(quoted, b.String())
+	}
+	if name != "" {
+		if len(quoted) > 0 {
+			delim = quoted[0]
 		}
+		return delim, name
+	}
+	if len(quoted) >= 2 {
+		return quoted[0], quoted[len(quoted)-1]
+	}
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return "", ""
+	}
+	if len(quoted) == 1 {
+		// NIL delimiter + quoted name, or quoted delim + atom name.
+		if strings.HasPrefix(rest, "NIL") {
+			return "", quoted[0]
+		}
+		return quoted[0], fields[len(fields)-1]
+	}
+	return "", fields[len(fields)-1]
+}
+
+// ListFolders returns mailbox names with their flags (legacy helper).
+func (c *IMAPClient) ListFolders() (map[string]string, error) {
+	infos, err := c.ListFolderInfos()
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, fi := range infos {
+		out[fi.Name] = fi.Flags
 	}
 	return out, nil
 }

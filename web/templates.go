@@ -1,6 +1,7 @@
 package web
 
 import (
+	"fmt"
 	"hash/fnv"
 	"html/template"
 	"net/http"
@@ -25,7 +26,17 @@ var tmpl = template.Must(template.New("youshu").Funcs(template.FuncMap{
 	"hasPerm":       hasPerm,
 	"providerHint":  func(id string) string { return core.ProviderByID(id).AuthHint },
 	"sourceLabel":   sourceLabel,
-	"joinAddrs":     func(list []string) string { return strings.Join(list, ", ") },
+	"fileSize": func(n int) string {
+		switch {
+		case n >= 1<<20:
+			return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
+		case n >= 1<<10:
+			return fmt.Sprintf("%.1f KB", float64(n)/(1<<10))
+		default:
+			return fmt.Sprintf("%d B", n)
+		}
+	},
+	"joinAddrs": func(list []string) string { return strings.Join(list, ", ") },
 }).Parse(layout + pages))
 
 func render(w http.ResponseWriter, name string, data map[string]any) {
@@ -81,6 +92,8 @@ func permLabel(p string) string {
 		return "整理标记"
 	case core.PermMailSend:
 		return "直接发信（高危）"
+	case core.PermMailPurge:
+		return "彻底删除（高危）"
 	}
 	return p
 }
@@ -247,6 +260,25 @@ flex:none;align-self:center}
 body.density-compact .msg{padding:7px 14px}
 body.density-compact .msg .avatar{width:30px;height:30px;font-size:13px}
 body.density-compact .msg .snip{display:none}
+.nav .folders{margin:2px 0 8px 18px;display:flex;flex-direction:column;gap:1px}
+.nav .folders a{display:flex;align-items:center;gap:6px;padding:5px 10px;border-radius:7px;
+font-size:13.5px;color:var(--muted)}
+.nav .folders a:hover{background:var(--hover);color:var(--fg)}
+.nav .folders a.active{background:var(--sel);color:var(--fg);font-weight:600}
+.batchbar{display:flex;gap:6px;align-items:center;flex-wrap:wrap;flex:none;
+padding:8px 12px;border-bottom:1px solid var(--border);background:var(--panel2);font-size:13.5px}
+.batchbar button.plain,.batchbar button.danger{padding:4px 10px;font-size:13.5px}
+.batchbar select{padding:4px 6px;font-size:13.5px;max-width:150px}
+.msg .check{align-self:center;flex:none}
+.msg a.mainlink{display:flex;gap:10px;flex:1;min-width:0}
+.msg .starbtn{background:transparent;border:0;color:var(--muted);font-size:17px;
+padding:2px 4px;align-self:center;flex:none;cursor:pointer}
+.msg .starbtn.on{color:#d97706}
+.attachlist{margin-top:18px;border-top:1px solid var(--border);padding-top:14px}
+.attachlist a{display:inline-flex;gap:8px;align-items:center;background:var(--chip);
+border-radius:9px;padding:8px 14px;margin:0 8px 8px 0;font-size:14px}
+.attachlist a:hover{background:var(--sel)}
+.flash{margin:0 0 10px;font-size:14px}
 .tag{display:inline-block;background:var(--chip);color:var(--muted);font-size:11px;
 border-radius:4px;padding:0 5px;margin-left:4px;vertical-align:1px}
 .pager{display:flex;gap:8px;align-items:center;justify-content:center;flex:none;
@@ -353,9 +385,16 @@ border-right:0;border-bottom:1px solid var(--border);padding:10px}
 {{if .Counts.Attach}}<span class="count dim">{{.Counts.Attach}}</span>{{end}}</a>
 <h4>我的邮箱</h4>
 {{range .Accounts}}
-<a class="acct {{if eq .ID $.AccountID}}active{{end}}" href="/?account={{.ID}}">
+<a class="acct {{if and (eq .ID $.AccountID) (eq $.Folder "")}}active{{end}}" href="/?account={{.ID}}">
 <span class="dot" style="background:{{avatar .Email}}"></span>{{.Email}}
 {{with index $.AcctUnread .ID}}{{if .}}<span class="count">{{.}}</span>{{end}}{{end}}</a>
+{{with index $.FoldersByAccount .ID}}
+<div class="folders">
+{{range .}}<a class="{{if and (eq .AccountID $.AccountID) (eq .Name $.Folder)}}active{{end}}"
+ href="/?account={{.AccountID}}&folder={{.Name | urlquery}}">
+{{if eq .SpecialUse "inbox"}}📥{{else if eq .SpecialUse "sent"}}📤{{else if eq .SpecialUse "drafts"}}📝{{else if eq .SpecialUse "trash"}}🗑{{else if eq .SpecialUse "junk"}}🚫{{else if eq .SpecialUse "archive"}}🗄{{else}}📁{{end}}
+{{.Label}}{{if .Unread}}<span class="count">{{.Unread}}</span>{{end}}</a>{{end}}
+</div>{{end}}
 {{else}}<div class="muted" style="padding:4px 10px">还没有账号</div>{{end}}
 <div class="spacer"></div>
 <a class="item {{if eq .Page "settings"}}active{{end}}" href="/settings">⚙ 设置中心</a>
@@ -401,27 +440,57 @@ const pages = `
 {{if .AccountID}}<input type="hidden" name="account" value="{{.AccountID}}">{{end}}
 {{if ne .View "all"}}<input type="hidden" name="view" value="{{.View}}">{{end}}
 <button>搜索</button></form>
+{{if .Error}}<p class="flash err">{{.Error}}</p>{{end}}{{if .OK}}<p class="flash ok">{{.OK}}</p>{{end}}
+{{if .IsTrash}}<p class="muted" style="margin:0 0 8px">回收站里的邮件可「彻底删除」（不可恢复）；普通删除只是移到回收站。</p>{{end}}
 <div class="filters">
-<a href="{{.BaseURL}}view=all" class="{{if eq .View "all"}}active{{end}}">全部</a>
+<a href="{{.BaseURL}}view=all" class="{{if and (eq .View "all") (eq .Folder "")}}active{{end}}">全部</a>
 <a href="{{.BaseURL}}view=unseen" class="{{if eq .View "unseen"}}active{{end}}">未读</a>
 <a href="{{.BaseURL}}view=flagged" class="{{if eq .View "flagged"}}active{{end}}">星标</a>
 <a href="{{.BaseURL}}view=attach" class="{{if eq .View "attach"}}active{{end}}">有附件</a>
 <span class="muted" style="align-self:center">共 {{.Counts.Total}} 封 · 未读 {{.Counts.Unread}}</span>
 </div></div>
+<form method="post" action="/batch" id="batchform" style="display:contents">
+<input type="hidden" name="back" value="{{.ListURL}}">
+<div class="batchbar">
+<label style="display:flex;gap:5px;align-items:center">
+<input type="checkbox" id="checkall"> 全选本页</label>
+<button class="plain" name="op" value="read">标已读</button>
+<button class="plain" name="op" value="unread">标未读</button>
+<button class="plain" name="op" value="star">★ 星标</button>
+<button class="plain" name="op" value="unstar">取消星标</button>
+<button class="plain" name="op" value="archive">归档</button>
+{{if .IsTrash}}<button class="danger" name="op" value="purge"
+ onclick="return confirm('彻底删除选中的邮件？服务器上也将永久删除，不可恢复。')">彻底删除</button>
+{{else}}<button class="danger" name="op" value="delete"
+ onclick="return confirm('删除选中的邮件？将移到回收站。')">删除</button>{{end}}
+{{if .AccountID}}<select name="dest" title="移动到">
+{{range index .FoldersByAccount .AccountID}}{{if ne .Name $.Folder}}<option value="{{.Name}}">移到：{{.Label}}</option>{{end}}{{end}}
+</select><button class="plain" name="op" value="move">移动</button>{{end}}
+</div>
 <div class="msglist">
 {{range .Messages}}
-<a class="msg{{if not .Seen}} unseen{{end}}{{if and $.M (eq .ID $.M.ID)}} sel{{end}}"
-   href="{{$.BaseURL}}view={{$.View}}&id={{.ID}}">
+<div class="msg{{if not .Seen}} unseen{{end}}{{if and $.M (eq .ID $.M.ID)}} sel{{end}}">
+<input type="checkbox" class="check msgcheck" name="ids" value="{{.ID}}">
+<a class="mainlink" href="{{$.BaseURL}}view={{$.View}}&id={{.ID}}">
 <span class="avatar" style="background:{{avatar (sender .FromName .FromEmail .From)}}">{{initial (sender .FromName .FromEmail .From)}}</span>
 <span class="main">
 <span class="row1"><span class="from">{{sender .FromName .FromEmail .From}}</span>
-{{if .Flagged}}<span title="星标">★</span>{{end}}{{if .HasAttach}}<span title="附件">📎</span>{{end}}
+{{if .HasAttach}}<span title="附件">📎</span>{{end}}
 <span class="time">{{reltime .Date}}</span></span>
 <span class="subj">{{if .Subject}}{{.Subject}}{{else}}(无主题){{end}}{{if eq $.AccountID 0}}<span class="tag">{{.AccountMail}}</span>{{end}}</span>
 <span class="snip">{{.Snippet}}</span>
-</span>{{if not .Seen}}<span class="udot"></span>{{end}}</a>
-{{else}}<div class="empty">暂无邮件。<br>先到「设置中心 → 邮箱与签名」添加邮箱，或换个筛选试试。</div>{{end}}
+</span></a>
+<button class="starbtn{{if .Flagged}} on{{end}}" formaction="/star" name="id" value="{{.ID}}"
+ title="{{if .Flagged}}取消星标{{else}}加星标{{end}}">{{if .Flagged}}★{{else}}☆{{end}}</button>
+{{if not .Seen}}<span class="udot"></span>{{end}}</div>
+{{else}}<div class="empty">暂无邮件。<br>先到「设置中心 → 邮箱与签名」添加邮箱，或换个筛选试试。{{if .Folder}}<br>文件夹正在后台同步，稍后刷新。{{end}}</div>{{end}}
 </div>
+</form>
+<script>
+document.getElementById('checkall').addEventListener('change',function(e){
+  document.querySelectorAll('.msgcheck').forEach(function(c){c.checked=e.target.checked});
+});
+</script>
 {{if or .PrevURL .NextURL}}<div class="pager">
 {{if .PrevURL}}<a href="{{.PrevURL}}">← 上一页</a>{{end}}
 <span class="muted">第 {{.PageNum}} 页</span>
@@ -439,16 +508,39 @@ const pages = `
 <a href="/compose?reply={{.M.ID}}"><button class="plain" type="button">↩ 回复</button></a>
 <a href="/compose?replyall={{.M.ID}}"><button class="plain" type="button">↩↩ 回复全部</button></a>
 <a href="/compose?forward={{.M.ID}}"><button class="plain" type="button">➡ 转发</button></a>
+<form class="inline" method="post" action="/star">
+<input type="hidden" name="id" value="{{.M.ID}}">
+<input type="hidden" name="back" value="{{.SelfURL}}">
+<button class="plain">{{if .M.Flagged}}★ 取消星标{{else}}☆ 加星标{{end}}</button></form>
+<form class="inline" method="post" action="/organize">
+<input type="hidden" name="id" value="{{.M.ID}}">
+<input type="hidden" name="back" value="{{.SelfURL}}">
+<button class="plain" name="op" value="archive">🗄 归档</button>
+{{if .MInTrash}}<button class="danger" name="op" value="purge"
+ onclick="return confirm('彻底删除这封邮件？服务器上也将永久删除，不可恢复。')">彻底删除</button>
+{{else}}<button class="danger" name="op" value="delete"
+ onclick="return confirm('删除这封邮件？将移到回收站（无回收站的账号为服务器标记删除并本地隐藏）。')">🗑 删除</button>{{end}}
+</form>
+<form class="inline" method="post" action="/organize" style="display:inline-flex;gap:6px">
+<input type="hidden" name="id" value="{{.M.ID}}">
+<input type="hidden" name="back" value="{{.SelfURL}}">
+<select name="dest">{{range index .FoldersByAccount .M.AccountID}}{{if ne .Name $.M.Folder}}<option value="{{.Name}}">{{.Label}}</option>{{end}}{{end}}</select>
+<button class="plain" name="op" value="move">移动到</button></form>
 </div>
 <h2>{{if .M.Subject}}{{.M.Subject}}{{else}}(无主题){{end}}</h2>
 <div class="sendercard">
 <span class="avatar" style="background:{{avatar (sender .M.FromName .M.FromEmail .M.From)}}">{{initial (sender .M.FromName .M.FromEmail .M.From)}}</span>
 <div><div><b>{{sender .M.FromName .M.FromEmail .M.From}}</b>
 {{if .M.FromEmail}}<span class="muted">&lt;{{.M.FromEmail}}&gt;</span>{{end}}</div>
-<div class="muted">收件人 {{.M.To}} · {{fulldate .M.Date}} · 账号 {{.M.AccountMail}}{{if .M.HasAttach}} · 📎 有附件{{end}}</div></div>
+<div class="muted">收件人 {{.M.To}} · {{fulldate .M.Date}} · 账号 {{.M.AccountMail}} · 文件夹 {{.MFolderLabel}}{{if .M.HasAttach}} · 📎 有附件{{end}}</div></div>
 </div>
 {{if .M.BodyHTML}}<iframe class="bodyhtml" sandbox="" srcdoc="{{.M.BodyHTML}}"></iframe>
 {{else}}<div class="bodytext">{{.M.BodyText}}</div>{{end}}
+{{if .M.Attachments}}<div class="attachlist"><b>附件（{{len .M.Attachments}}）</b>
+<p class="muted" style="margin:4px 0 10px">点击下载时才从邮箱服务器拉取，下载后本地缓存。</p>
+{{range .M.Attachments}}<a href="/attachment?message={{$.M.ID}}&att={{.ID}}">📎 {{.Filename}}
+<span class="muted">{{fileSize .Size}}</span></a>{{end}}</div>
+{{else if .M.HasAttach}}<div class="attachlist"><span class="muted">附件信息同步中，刷新页面后可下载。</span></div>{{end}}
 </div>
 {{else}}<div class="placeholder">← 选择一封邮件阅读</div>{{end}}
 </section>
@@ -709,6 +801,7 @@ document.getElementById('copyjson').addEventListener('click',function(){
 <label><input type="checkbox" name="perm_mail_read" value="1" checked> 查/读邮件（mail:read）</label>
 <label><input type="checkbox" name="perm_mail_organize" value="1" checked> 整理标记（mail:organize）</label>
 <label><input type="checkbox" name="perm_mail_send" value="1"> 直接发信（高危 mail:send）</label>
+<label><input type="checkbox" name="perm_mail_purge" value="1"> 彻底删除（高危 mail:purge，不可恢复）</label>
 <label class="muted"><input type="checkbox" disabled> 读通讯录（contacts:read，暂未支持）</label>
 </div>
 <button style="width:100%">生成 Token</button>

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -94,12 +95,15 @@ func (s *Service) UpdateAccountFull(id int64, in AccountInput) (*Account, error)
 	return acct, nil
 }
 
+// dialIMAP is a test hook (fake IMAP servers in organize tests).
+var dialIMAP = DialIMAP
+
 func (s *Service) connect(acct *Account) (*IMAPClient, error) {
 	code, err := s.Store.AccountAuthCode(acct.ID)
 	if err != nil {
 		return nil, err
 	}
-	c, err := DialIMAP(acct.IMAPHost, acct.IMAPPort)
+	c, err := dialIMAP(acct.IMAPHost, acct.IMAPPort)
 	if err != nil {
 		return nil, err
 	}
@@ -144,13 +148,79 @@ func (s *Service) syncAccount(acct *Account) error {
 		return err
 	}
 	defer c.Close()
-	info, err := c.Select("INBOX")
+	// Refresh the folder list; INBOX + special folders auto-sync,
+	// user folders sync on demand (SyncFolder) to keep cycles cheap
+	// and avoid Gmail virtual-folder duplication.
+	var folders []*Folder
+	if infos, err := c.ListFolderInfos(); err == nil && len(infos) > 0 {
+		folders, _ = s.Store.UpsertFolders(acct.ID, infos)
+	}
+	if len(folders) == 0 {
+		folders = []*Folder{{AccountID: acct.ID, Name: "INBOX", SpecialUse: FolderInbox, Selectable: true}}
+	}
+	var firstErr error
+	for _, f := range folders {
+		if !f.AutoSync() {
+			continue
+		}
+		n, err := s.syncFolder(c, acct, f)
+		if err != nil {
+			log.Printf("sync %s folder %s: %v", acct.Email, f.Name, err)
+			if f.Name == "INBOX" {
+				firstErr = err
+			}
+			continue
+		}
+		if f.Name == "INBOX" && n > 0 && s.OnNewMail != nil {
+			s.OnNewMail(acct, n)
+		}
+	}
+	return firstErr
+}
+
+// SyncFolder syncs one folder on demand (user folders, or after a
+// move into a folder that does not auto-sync).
+func (s *Service) SyncFolder(accountID int64, folderName string) error {
+	acct, err := s.Store.GetAccount(accountID)
 	if err != nil {
 		return err
 	}
-	lastUID, validity, _ := s.Store.AccountSyncState(acct.ID)
+	c, err := s.connect(acct)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	if infos, err := c.ListFolderInfos(); err == nil && len(infos) > 0 {
+		s.Store.UpsertFolders(acct.ID, infos)
+	}
+	f, err := s.Store.GetFolder(accountID, folderName)
+	if err != nil {
+		f = &Folder{AccountID: accountID, Name: folderName, Selectable: true,
+			SpecialUse: DetectSpecialUse(folderName, "", "")}
+	}
+	_, err = s.syncFolder(c, acct, f)
+	return err
+}
+
+// syncFolder incrementally syncs one folder using its own cursor.
+// Returns the number of newly fetched messages.
+func (s *Service) syncFolder(c *IMAPClient, acct *Account, f *Folder) (int, error) {
+	info, err := c.Select(f.Name)
+	if err != nil {
+		return 0, err
+	}
+	lastUID, validity := f.LastUID, f.UIDValidity
+	if f.Name == "INBOX" {
+		// Account cursor is authoritative for INBOX (pre-v0.5 data,
+		// one-time repair resyncs reset it there).
+		if au, av, err := s.Store.AccountSyncState(acct.ID); err == nil {
+			lastUID, validity = au, av
+		}
+	}
 	if validity != 0 && info.UIDValidity != 0 && validity != info.UIDValidity {
-		lastUID = 0 // mailbox rebuilt; resync
+		// Mailbox rebuilt: cached UIDs are meaningless, drop and resync.
+		s.Store.db.Exec(`DELETE FROM messages WHERE account_id=? AND folder=?`, acct.ID, f.Name)
+		lastUID = 0
 	}
 
 	var criteria string
@@ -163,9 +233,8 @@ func (s *Service) syncAccount(acct *Account) error {
 	}
 	uids, err := c.UIDSearch(criteria)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	// UID n:* also matches the highest existing UID when none are newer.
 	filtered := uids[:0]
 	for _, u := range uids {
 		if u > lastUID {
@@ -181,59 +250,94 @@ func (s *Service) syncAccount(acct *Account) error {
 		end := min(i+batch, len(uids))
 		fetched, err := c.UIDFetch(uids[i:end])
 		if err != nil {
-			return err
+			return newCount, err
 		}
-		for _, f := range fetched {
-			m, err := ParseMessage(f.Raw)
+		for _, fm := range fetched {
+			m, err := ParseMessage(fm.Raw)
 			if err != nil {
 				continue
 			}
 			if m.Date.IsZero() {
-				m.Date = f.InternalDate
+				m.Date = fm.InternalDate
 			}
 			m.AccountID = acct.ID
-			m.Folder = "INBOX"
-			m.UID = f.UID
-			m.Size = f.Size
-			for _, fl := range f.Flags {
-				if fl == `\Seen` {
+			m.Folder = f.Name
+			m.UID = fm.UID
+			m.Size = fm.Size
+			for _, fl := range fm.Flags {
+				switch fl {
+				case `\Seen`:
 					m.Seen = true
-				}
-				if fl == `\Flagged` {
+				case `\Flagged`:
 					m.Flagged = true
+				case `\Deleted`:
+					m.Deleted = true
 				}
 			}
 			if err := s.Store.UpsertMessage(m); err == nil {
 				newCount++
 			}
-			if f.UID > maxUID {
-				maxUID = f.UID
+			if fm.UID > maxUID {
+				maxUID = fm.UID
 			}
 		}
 	}
 
-	// Reconcile seen flags for the most recent known messages.
-	if recent, err := s.Store.ListMessages(ListOptions{AccountID: acct.ID, Limit: 200}); err == nil && len(recent) > 0 {
-		known := make([]uint32, 0, len(recent))
-		byUID := map[uint32]int64{}
-		for _, m := range recent {
-			known = append(known, m.UID)
-			byUID[m.UID] = m.ID
+	s.reconcileFolder(c, acct, f)
+	if err := s.Store.UpdateFolderSyncState(acct.ID, f.Name, maxUID, info.UIDValidity); err != nil {
+		return newCount, err
+	}
+	return newCount, nil
+}
+
+// reconcileFolder aligns local state with the server for one folder:
+// flags (seen/flagged/deleted) for recent messages, and removal of
+// local rows whose UID vanished server-side (moved/expunged by
+// another client). Best-effort: failures never fail the sync.
+func (s *Service) reconcileFolder(c *IMAPClient, acct *Account, f *Folder) {
+	local, err := s.Store.FolderMessageUIDs(acct.ID, f.Name)
+	if err != nil || len(local) == 0 {
+		return
+	}
+	// Vanished-UID check against the full server UID list. Local is a
+	// subset (history range), so local-not-on-server means gone.
+	if all, err := c.UIDSearch("ALL"); err == nil && (len(all) > 0 || len(local) == 0) {
+		onServer := make(map[uint32]bool, len(all))
+		for _, u := range all {
+			onServer[u] = true
 		}
-		if flags, err := c.UIDFetchFlags(known); err == nil {
-			for uid, seen := range flags {
-				s.Store.SetMessageSeen(byUID[uid], seen)
+		// Safety: an empty result while we hold mail is more likely a
+		// server hiccup than a mass expunge; skip pruning then.
+		if len(all) > 0 {
+			for uid, id := range local {
+				if !onServer[uid] {
+					s.Store.DeleteMessageRow(id)
+					delete(local, uid)
+				}
 			}
 		}
 	}
-
-	if err := s.Store.UpdateSyncState(acct.ID, maxUID, info.UIDValidity, ""); err != nil {
-		return err
+	// Flag reconciliation for the most recent 200 local messages
+	// (including locally-hidden \Deleted ones, so an un-delete in
+	// another client brings the message back).
+	uids := make([]uint32, 0, len(local))
+	for uid := range local {
+		uids = append(uids, uid)
 	}
-	if newCount > 0 && s.OnNewMail != nil {
-		s.OnNewMail(acct, newCount)
+	sort.Slice(uids, func(i, j int) bool { return uids[i] > uids[j] })
+	if len(uids) > 200 {
+		uids = uids[:200]
 	}
-	return nil
+	known := uids
+	byUID := local
+	if flags, err := c.UIDFetchFlags(known); err == nil {
+		for uid, fl := range flags {
+			id := byUID[uid]
+			s.Store.SetMessageSeen(id, fl.Seen)
+			s.Store.SetMessageFlagged(id, fl.Flagged)
+			s.Store.SetMessageDeleted(id, fl.Deleted)
+		}
+	}
 }
 
 // MarkSeen updates local state and syncs \Seen back to the server.

@@ -13,7 +13,7 @@
 
 ```
 core/       Go 库：账号、IMAP 同步引擎、SQLite 存储、搜索。不感知平台。
-mcp/        MCP 服务层（streamable HTTP，Bearer token 权限：mail:read/organize/send）
+mcp/        MCP 服务层（streamable HTTP，Bearer token 权限：mail:read/organize/send/purge）
 web/        Web 界面（服务端渲染 + 少量 JS）
 server/     常驻服务入口：core+mcp+web 单二进制
 packaging/  各平台打包（fnos/ 飞牛 fpk，后续群晖/威联通/Docker/桌面/手机）
@@ -23,6 +23,30 @@ packaging/  各平台打包（fnos/ 飞牛 fpk，后续群晖/威联通/Docker/�
 当前 monorepo 单 Go module `github.com/youshu/youshu`。
 
 ## 更新日志
+
+### 0.5.0
+- 邮件整理体系：星标（`STORE \Flagged` 同步回服务器，列表/阅读页可切换，
+  星标筛选跨文件夹）；文件夹同步（LIST + 特殊文件夹识别
+  Sent/Drafts/Trash/Junk/Archive，修改版 UTF-7 名称解码），收件箱与
+  特殊文件夹每轮自动同步、用户文件夹打开时按需同步，各文件夹独立
+  UID 游标与状态对账（已读/星标/删除、服务器已消失邮件本地清理）
+- 移动/删除/归档：UID MOVE（无 MOVE 能力时 COPY+删除标记+expunge
+  回退，COPYUID 对齐本地记录）；删除=移到回收站，无回收站的账号为
+  服务器标记 `\Deleted` 并本地隐藏（界面明示）；归档=移到归档文件夹
+  （缺失时尝试创建）；回收站内可彻底删除（expunge，不可恢复，二次确认）
+- 附件：同步时只存元数据（文件名/大小/分段号），阅读页附件列表，
+  点击下载才按需拉取（`BODY.PEEK[part]`，失败回退整封拉取）并本地缓存；
+  旧邮件附件信息首次打开时自动补齐
+- 批量操作：列表多选/全选本页，批量标已读/未读/星标/归档/删除/
+  彻底删除（回收站内）/移动（单账号视图），反馈成功/失败数
+- MCP 新工具：`list_folders`、`list_attachments`（mail:read），
+  `mark_starred`/`mark_unstarred`/`move_message`/`delete_message`/
+  `archive_message`（mail:organize），`purge_message`（新增独立高危
+  权限 mail:purge，不被 mail:send 或旧 Token 隐含）；`list_messages`
+  支持 folder/flagged_only。聚合收件箱/未读只看各账号收件箱，
+  星标/有附件跨文件夹（不含回收站/垃圾邮件）
+- 升级兼容：旧库自动迁移（schema v5），账号/邮件/Token 全部保留，
+  收件箱游标自动播种到文件夹表
 
 ### 0.4.0
 - 发信体系：SMTP 发信（465 SSL / 587 STARTTLS、AUTH LOGIN/PLAIN）、
@@ -72,9 +96,13 @@ packaging/  各平台打包（fnos/ 飞牛 fpk，后续群晖/威联通/Docker/�
   （全部 / 90 天 / 30 天 / 仅新邮件），添加前先验证登录
 - 增量同步（UID 游标 + 已读状态对账），周期同步可配
 - 聚合收件箱、未读筛选、全文搜索（主题/发件人/正文）
-- 标记已读/未读并同步回服务器（IMAP `STORE \Seen`）
-- MCP 工具：`list_accounts`、`list_messages`、`search_messages`、
-  `read_message`、`mark_read`、`mark_unread`、`sync_account`
+- 标记已读/未读、星标、移动/删除/归档/彻底删除并同步回服务器
+- 文件夹浏览与同步、附件按需下载、批量整理
+- MCP 工具：`list_accounts`、`list_folders`、`list_messages`、
+  `search_messages`、`read_message`、`list_attachments`、`mark_read`、
+  `mark_unread`、`mark_starred`、`mark_unstarred`、`move_message`、
+  `delete_message`、`archive_message`、`purge_message`（mail:purge）、
+  `sync_account`、草稿/发信工具（见更新日志）
 - 授权码 AES-256-GCM 加密存储（主密码派生或本地密钥文件），不明文落盘
 - 界面登录口令；监听地址可配置，默认 `127.0.0.1:18787`
 
@@ -97,7 +125,7 @@ YOUSHU_DATA_DIR=./data ./youshu-server
 | `YOUSHU_LISTEN` | 监听地址（默认 `127.0.0.1:18787`） |
 | `YOUSHU_ADMIN_PASSWORD` / `YOUSHU_ADMIN_PASSWORD_FILE` | 界面口令（不设则首次访问设置） |
 | `YOUSHU_MASTER_PASSWORD` | 用主密码派生授权码加密密钥（不设则用数据目录内 `master.key`） |
-| `YOUSHU_MCP_TOKEN_READ/ORGANIZE/SEND` | 预置 MCP token（也可在界面「设置」生成） |
+| `YOUSHU_MCP_TOKEN_READ/ORGANIZE/SEND/PURGE` | 预置 MCP token（也可在界面「设置」生成） |
 | `YOUSHU_SYNC_INTERVAL_MIN` | 同步间隔分钟（默认 5） |
 
 MCP 客户端配置示例：
@@ -120,7 +148,6 @@ MCP 客户端配置示例：
 
 ## 路线图
 
-- 附件下载、星标/移动/删除/归档
 - IMAP IDLE 实时监听、新邮件提醒事件接口接各平台通知
 - POP3、规则过滤、验证码提取
 - 群晖/威联通/Docker/桌面/手机形态打包
