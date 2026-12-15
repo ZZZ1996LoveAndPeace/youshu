@@ -498,8 +498,11 @@ box-shadow:var(--shadow);padding:36px 40px;width:340px;max-width:100%}
 .shell.settings{grid-template-columns:200px 190px minmax(0,1fr)}}
 @media(max-width:820px){
 .shell{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
-.shell.settings{grid-template-rows:auto auto minmax(0,1fr)}
-.shell.two{grid-template-columns:minmax(0,1fr)}
+/* settings must also drop the desktop 3 columns (higher specificity than .shell) */
+.shell.settings{grid-template-columns:minmax(0,1fr);
+grid-template-rows:auto auto minmax(0,1fr)}
+.shell.two{grid-template-columns:minmax(0,1fr);
+grid-template-rows:auto minmax(0,1fr)}
 /* one compact top bar: menu + brand + unread badge + compose */
 .topbar{display:flex;align-items:center;gap:10px;flex:none;
 padding:8px 12px;background:var(--panel2);border-bottom:1px solid var(--border)}
@@ -536,12 +539,30 @@ body.drawer-open .scrim{opacity:1;pointer-events:auto}
 .readpane{padding:10px}
 .readcard{padding:16px}
 .toolbar{position:sticky;top:-10px;background:var(--panel);padding:10px 0 8px;z-index:5}
+/* settings: subnav becomes a horizontally scrolling chip row */
 .subnav{display:flex;gap:6px;align-items:center;overflow-x:auto;overflow-y:hidden;
-border-right:0;border-bottom:1px solid var(--border);padding:10px}
-.subnav h3{margin:0 6px 0 0;white-space:nowrap}
-.subnav a.item{white-space:nowrap}
-.content{padding:16px}
+border-right:0;border-bottom:1px solid var(--border);padding:8px 10px;
+background:var(--panel);scrollbar-width:none;-webkit-overflow-scrolling:touch}
+.subnav::-webkit-scrollbar{display:none}
+.subnav h3{display:none}
+.subnav a.item{white-space:nowrap;flex:none;padding:7px 13px;border-radius:999px;
+background:var(--chip);font-size:14px;min-height:36px}
+.subnav a.item.active{background:var(--accent);color:var(--accent-fg)}
+/* settings content: single column, full width, own scroll */
+.content{padding:14px 12px 28px;min-height:0}
+.content .inner{max-width:none}
+.content h2{font-size:18px}
+.card{padding:16px 14px;border-radius:12px}
+.acctcard .actions{margin-left:0}
 .grid2{grid-template-columns:1fr}
+.content input[type=text],.content input[type=email],.content input[type=password],
+.content input[type=number],.content input[type=search],.content select,
+.content textarea{width:100%;max-width:100%}
+.content button{min-height:40px}
+.content table{display:block;overflow-x:auto;-webkit-overflow-scrolling:touch}
+.content td,.content th{white-space:nowrap;padding:8px 10px 8px 0}
+.content pre.code{max-width:100%}
+input,select,textarea{font-size:16px}
 }
 </style></head><body class="density-{{.Prefs.Density}}">
 {{end}}

@@ -11,7 +11,7 @@ import (
 )
 
 // Version is the current YouShu release version.
-const Version = "0.9.3"
+const Version = "0.9.4"
 
 // Receiving protocols.
 const (
