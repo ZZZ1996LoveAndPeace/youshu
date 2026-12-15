@@ -153,6 +153,9 @@ func (s *Service) syncAccount(acct *Account) error {
 			if err != nil {
 				continue
 			}
+			if m.Date.IsZero() {
+				m.Date = f.InternalDate
+			}
 			m.AccountID = acct.ID
 			m.Folder = "INBOX"
 			m.UID = f.UID

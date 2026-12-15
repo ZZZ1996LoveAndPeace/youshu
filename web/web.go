@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"html/template"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -69,7 +70,7 @@ func (h *Handler) newSession(w http.ResponseWriter) {
 
 func (h *Handler) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/", h.guard(h.inbox))
-	mux.HandleFunc("/message", h.guard(h.message))
+	mux.HandleFunc("/message", h.guard(h.inbox))
 	mux.HandleFunc("/accounts", h.guard(h.accounts))
 	mux.HandleFunc("/accounts/add", h.guard(h.addAccount))
 	mux.HandleFunc("/accounts/delete", h.guard(h.deleteAccount))
@@ -141,39 +142,160 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 
+type counts struct{ Total, Unread, Flagged, Attach int }
+
+// navData builds the shared left-nav data (accounts + unread badges).
+func (h *Handler) navData() map[string]any {
+	accounts, _ := h.svc.Store.ListAccounts()
+	acctUnread, _ := h.svc.Store.AccountUnreadCounts()
+	total, unread, flagged, attach, _ := h.svc.Store.MessageCounts(0)
+	return map[string]any{
+		"Accounts": accounts, "AcctUnread": acctUnread,
+		"Counts": counts{total, unread, flagged, attach},
+		"View":   "all", "AccountID": int64(0), "Page": "",
+	}
+}
+
 func (h *Handler) inbox(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/" {
+	if r.URL.Path != "/" && r.URL.Path != "/message" {
 		http.NotFound(w, r)
 		return
 	}
-	accountID, _ := strconv.ParseInt(r.URL.Query().Get("account"), 10, 64)
+	q := r.URL.Query()
+	accountID, _ := strconv.ParseInt(q.Get("account"), 10, 64)
+	view := q.Get("view")
+	if q.Get("unseen") == "1" { // v0.1 link compat
+		view = "unseen"
+	}
+	switch view {
+	case "unseen", "flagged", "attach":
+	default:
+		view = "all"
+	}
+	page, _ := strconv.Atoi(q.Get("page"))
+	if page < 1 {
+		page = 1
+	}
+	const pageSize = 50
 	msgs, err := h.svc.Store.ListMessages(core.ListOptions{
-		AccountID:  accountID,
-		UnseenOnly: r.URL.Query().Get("unseen") == "1",
-		Query:      r.URL.Query().Get("q"),
-		Limit:      100,
+		AccountID:   accountID,
+		UnseenOnly:  view == "unseen",
+		FlaggedOnly: view == "flagged",
+		AttachOnly:  view == "attach",
+		Query:       q.Get("q"),
+		Limit:       pageSize + 1,
+		Offset:      (page - 1) * pageSize,
 	})
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	accounts, _ := h.svc.Store.ListAccounts()
-	unread, _ := h.svc.Store.UnreadCount(0)
-	render(w, "inbox", map[string]any{
-		"Messages": msgs, "Accounts": accounts, "Unread": unread,
-		"AccountID": accountID, "Query": r.URL.Query().Get("q"),
-		"Unseen": r.URL.Query().Get("unseen") == "1",
-	})
-}
-
-func (h *Handler) message(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64)
-	m, err := h.svc.Store.GetMessage(id)
-	if err != nil {
-		http.NotFound(w, r)
-		return
+	hasNext := len(msgs) > pageSize
+	if hasNext {
+		msgs = msgs[:pageSize]
 	}
-	render(w, "message", map[string]any{"M": m})
+
+	data := h.navData()
+	data["Messages"] = msgs
+	data["AccountID"] = accountID
+	data["Query"] = q.Get("q")
+	data["View"] = view
+	data["PageNum"] = page
+
+	base := url.Values{}
+	if accountID > 0 {
+		base.Set("account", strconv.FormatInt(accountID, 10))
+	}
+	if q.Get("q") != "" {
+		base.Set("q", q.Get("q"))
+	}
+	if page > 1 {
+		base.Set("page", strconv.Itoa(page))
+	}
+	baseURL := "/?"
+	if len(base) > 0 {
+		baseURL += base.Encode() + "&"
+	}
+	data["BaseURL"] = baseURL
+	pageURL := func(p int) string {
+		v := url.Values{}
+		if accountID > 0 {
+			v.Set("account", strconv.FormatInt(accountID, 10))
+		}
+		if q.Get("q") != "" {
+			v.Set("q", q.Get("q"))
+		}
+		v.Set("view", view)
+		if p > 1 {
+			v.Set("page", strconv.Itoa(p))
+		}
+		return "/?" + v.Encode()
+	}
+	if page > 1 {
+		data["PrevURL"] = pageURL(page - 1)
+	}
+	if hasNext {
+		data["NextURL"] = pageURL(page + 1)
+	}
+
+	title := "聚合收件箱"
+	if accountID > 0 {
+		for _, a := range data["Accounts"].([]*core.Account) {
+			if a.ID == accountID {
+				title = a.Email
+			}
+		}
+	} else {
+		switch view {
+		case "unseen":
+			title = "未读邮件"
+		case "flagged":
+			title = "星标邮件"
+		case "attach":
+			title = "有附件"
+		}
+	}
+	data["Title"] = title
+
+	// Selected message for the reading pane.
+	if id, _ := strconv.ParseInt(q.Get("id"), 10, 64); id > 0 {
+		if m, err := h.svc.Store.GetMessage(id); err == nil {
+			if !m.Seen {
+				// Opening a message marks it read (and syncs \Seen back).
+				// Local-first: even if the server sync fails (offline),
+				// opening the message marks it read in the UI; the next
+				// flag reconciliation settles the server state.
+				_ = h.svc.MarkSeen(id, true)
+				if err := h.svc.Store.SetMessageSeen(id, true); err == nil {
+					m.Seen = true
+					if c, ok := data["Counts"].(counts); ok && c.Unread > 0 {
+						c.Unread--
+						data["Counts"] = c
+					}
+					if au, ok := data["AcctUnread"].(map[int64]int); ok && au[m.AccountID] > 0 {
+						au[m.AccountID]--
+					}
+					for _, lm := range msgs {
+						if lm.ID == id {
+							lm.Seen = true
+						}
+					}
+				}
+			}
+			data["M"] = m
+			self := url.Values{}
+			if accountID > 0 {
+				self.Set("account", strconv.FormatInt(accountID, 10))
+			}
+			if q.Get("q") != "" {
+				self.Set("q", q.Get("q"))
+			}
+			self.Set("view", view)
+			self.Set("id", strconv.FormatInt(id, 10))
+			data["SelfURL"] = "/?" + self.Encode()
+		}
+	}
+	render(w, "inbox", data)
 }
 
 func (h *Handler) mark(w http.ResponseWriter, r *http.Request) {
@@ -187,12 +309,19 @@ func (h *Handler) mark(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "标记失败（同步回服务器出错）: "+err.Error(), 502)
 		return
 	}
-	http.Redirect(w, r, r.FormValue("back"), http.StatusSeeOther)
+	back := r.FormValue("back")
+	if !strings.HasPrefix(back, "/") || strings.HasPrefix(back, "//") {
+		back = "/"
+	}
+	http.Redirect(w, r, back, http.StatusSeeOther)
 }
 
 func (h *Handler) accounts(w http.ResponseWriter, r *http.Request) {
-	accounts, _ := h.svc.Store.ListAccounts()
-	render(w, "accounts", map[string]any{"Accounts": accounts, "Error": r.URL.Query().Get("err"), "OK": r.URL.Query().Get("ok")})
+	data := h.navData()
+	data["Page"] = "accounts"
+	data["Error"] = r.URL.Query().Get("err")
+	data["OK"] = r.URL.Query().Get("ok")
+	render(w, "accounts", data)
 }
 
 func (h *Handler) addAccount(w http.ResponseWriter, r *http.Request) {
@@ -227,7 +356,11 @@ func (h *Handler) syncAccount(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) settings(w http.ResponseWriter, r *http.Request) {
 	tokens, _ := h.svc.Store.ListMCPTokens()
-	render(w, "settings", map[string]any{"Tokens": tokens, "NewToken": r.URL.Query().Get("token")})
+	data := h.navData()
+	data["Page"] = "settings"
+	data["Tokens"] = tokens
+	data["NewToken"] = r.URL.Query().Get("token")
+	render(w, "settings", data)
 }
 
 func (h *Handler) createToken(w http.ResponseWriter, r *http.Request) {

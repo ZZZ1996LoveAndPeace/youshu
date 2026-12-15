@@ -9,10 +9,10 @@ import "time"
 type HistoryRange string
 
 const (
-	HistoryAll   HistoryRange = "all"
-	History90d   HistoryRange = "90d"
-	History30d   HistoryRange = "30d"
-	HistoryNew   HistoryRange = "new" // only mail arriving after setup
+	HistoryAll HistoryRange = "all"
+	History90d HistoryRange = "90d"
+	History30d HistoryRange = "30d"
+	HistoryNew HistoryRange = "new" // only mail arriving after setup
 )
 
 func (h HistoryRange) Since(now time.Time) (time.Time, bool) {
@@ -50,6 +50,8 @@ type Message struct {
 	MessageID   string    `json:"message_id,omitempty"`
 	Subject     string    `json:"subject"`
 	From        string    `json:"from"`
+	FromName    string    `json:"from_name,omitempty"`
+	FromEmail   string    `json:"from_email,omitempty"`
 	To          string    `json:"to,omitempty"`
 	Date        time.Time `json:"date"`
 	Snippet     string    `json:"snippet,omitempty"`

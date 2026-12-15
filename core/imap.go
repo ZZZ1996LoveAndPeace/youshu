@@ -126,7 +126,7 @@ func (c *IMAPClient) Login(email, authCode string) error {
 		return fmt.Errorf("login failed (check auth code / app password): %w", err)
 	}
 	// RFC 2971 ID — required by NetEase, harmless elsewhere; ignore errors.
-	c.cmd(`ID ("name" "YouShu" "version" "0.1.0" "vendor" "YouShu")`)
+	c.cmd(`ID ("name" "YouShu" "version" "0.2.0" "vendor" "YouShu")`)
 	return nil
 }
 
@@ -176,10 +176,11 @@ func (c *IMAPClient) UIDSearch(criteria string) ([]uint32, error) {
 }
 
 type FetchedMessage struct {
-	UID   uint32
-	Flags []string
-	Raw   []byte
-	Size  int
+	UID          uint32
+	Flags        []string
+	Raw          []byte
+	Size         int
+	InternalDate time.Time
 }
 
 // UIDFetch fetches full messages (BODY.PEEK[] so \Seen is not set by reading).
@@ -188,7 +189,7 @@ func (c *IMAPClient) UIDFetch(uids []uint32) ([]FetchedMessage, error) {
 		return nil, nil
 	}
 	set := uidSet(uids)
-	lines, err := c.cmd("UID FETCH %s (UID FLAGS RFC822.SIZE BODY.PEEK[])", set)
+	lines, err := c.cmd("UID FETCH %s (UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[])", set)
 	if err != nil {
 		return nil, err
 	}
@@ -208,6 +209,16 @@ func (c *IMAPClient) UIDFetch(uids []uint32) ([]FetchedMessage, error) {
 			rest := l[i+7:]
 			if j := strings.Index(rest, ")"); j >= 0 {
 				fm.Flags = strings.Fields(rest[:j])
+			}
+		}
+		head := l
+		if i := strings.Index(head, "\x00"); i >= 0 {
+			head = head[:i]
+		}
+		if i := strings.Index(head, `INTERNALDATE "`); i >= 0 {
+			rest := head[i+len(`INTERNALDATE "`):]
+			if j := strings.Index(rest, `"`); j >= 0 {
+				fm.InternalDate = ParseInternalDate(rest[:j])
 			}
 		}
 		parts := strings.Split(l, "\x00")
@@ -261,4 +272,15 @@ func uidSet(uids []uint32) string {
 		parts[i] = strconv.FormatUint(uint64(u), 10)
 	}
 	return strings.Join(parts, ",")
+}
+
+// ParseInternalDate parses an IMAP INTERNALDATE value
+// (e.g. "15-Dec-2026 09:33:00 +0800"); zero time on failure.
+func ParseInternalDate(s string) time.Time {
+	for _, layout := range []string{"02-Jan-2006 15:04:05 -0700", "2-Jan-2006 15:04:05 -0700"} {
+		if t, err := time.Parse(layout, strings.TrimSpace(s)); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
 }

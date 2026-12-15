@@ -107,7 +107,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeRPC(w, req.ID, map[string]any{
 			"protocolVersion": "2025-03-26",
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
-			"serverInfo":      map[string]any{"name": "youshu", "version": "0.1.0"},
+			"serverInfo":      map[string]any{"name": "youshu", "version": "0.2.0"},
 			"instructions":    "YouShu aggregated mailbox. Tools enforce the token scope (read/organize/send).",
 		})
 	case "notifications/initialized", "notifications/cancelled":
@@ -143,16 +143,16 @@ func prop(typ, desc string) map[string]any { return map[string]any{"type": typ, 
 var tools = []toolDef{
 	{"list_accounts", "List configured email accounts with unread counts.", schema(map[string]any{}), "read"},
 	{"list_messages", "List messages, newest first. Filter by account_id and unseen_only.", schema(map[string]any{
-		"account_id": prop("integer", "account id, omit for all accounts"),
+		"account_id":  prop("integer", "account id, omit for all accounts"),
 		"unseen_only": prop("boolean", "only unread messages"),
-		"limit": prop("integer", "max messages (default 50)"),
-		"offset": prop("integer", "pagination offset"),
+		"limit":       prop("integer", "max messages (default 50)"),
+		"offset":      prop("integer", "pagination offset"),
 	}), "read"},
 	{"search_messages", "Full-text search across subject, sender and body.", schema(map[string]any{
-		"query": prop("string", "search keywords"),
-		"account_id": prop("integer", "account id, omit for all accounts"),
+		"query":       prop("string", "search keywords"),
+		"account_id":  prop("integer", "account id, omit for all accounts"),
 		"unseen_only": prop("boolean", "only unread messages"),
-		"limit": prop("integer", "max messages (default 50)"),
+		"limit":       prop("integer", "max messages (default 50)"),
 	}, "query"), "read"},
 	{"read_message", "Read one message including body text.", schema(map[string]any{
 		"message_id": prop("integer", "message id from list/search"),

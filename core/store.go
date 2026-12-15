@@ -84,7 +84,66 @@ func (s *Store) migrate() error {
 		s.db.Exec(`CREATE TRIGGER IF NOT EXISTS msg_ad AFTER DELETE ON messages BEGIN
 			INSERT INTO messages_fts(messages_fts, rowid, subject, from_addr, body_text) VALUES('delete', old.id, old.subject, old.from_addr, old.body_text); END`)
 	}
-	return nil
+	return s.migrateV2()
+}
+
+// migrateV2 (v0.2.0): sender name/address columns, snippet regeneration,
+// and a one-time resync reset so dates/snippets stored by v0.1 (which fell
+// back to sync time and leaked CSS/JS into snippets) get repaired from the
+// server. Existing rows are kept; UpsertMessage refreshes their metadata.
+func (s *Store) migrateV2() error {
+	for _, col := range []string{"from_name", "from_email"} {
+		var n int
+		err := s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name=?`, col).Scan(&n)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			if _, err := s.db.Exec(`ALTER TABLE messages ADD COLUMN ` + col + ` TEXT NOT NULL DEFAULT ''`); err != nil {
+				return fmt.Errorf("migrate v2: %w", err)
+			}
+		}
+	}
+	if v, ok := s.GetSetting("schema_version"); ok && v >= "2" {
+		return nil
+	}
+	// Backfill sender split + clean snippets from stored bodies.
+	rows, err := s.db.Query(`SELECT id, from_addr, body_text, body_html FROM messages`)
+	if err != nil {
+		return err
+	}
+	type fix struct {
+		id                   int64
+		name, email, snippet string
+	}
+	var fixes []fix
+	for rows.Next() {
+		var id int64
+		var from, bodyText, bodyHTML string
+		if err := rows.Scan(&id, &from, &bodyText, &bodyHTML); err != nil {
+			rows.Close()
+			return err
+		}
+		name, email := parseFrom(from)
+		fixes = append(fixes, fix{id, name, email, MakeSnippet(bodyText, bodyHTML)})
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, f := range fixes {
+		if _, err := s.db.Exec(`UPDATE messages SET from_name=?, from_email=?, snippet=? WHERE id=?`,
+			f.name, f.email, f.snippet, f.id); err != nil {
+			return err
+		}
+	}
+	if len(fixes) > 0 {
+		// Force one full metadata-repair resync per account (dates).
+		if _, err := s.db.Exec(`UPDATE accounts SET last_uid=0`); err != nil {
+			return err
+		}
+	}
+	return s.SetSetting("schema_version", "2")
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -187,10 +246,20 @@ func (s *Store) UpdateSyncState(id int64, lastUID, uidValidity uint32, syncErr s
 // --- messages ---
 
 func (s *Store) UpsertMessage(m *Message) error {
-	_, err := s.db.Exec(`INSERT INTO messages(account_id,folder,uid,message_id,subject,from_addr,to_addr,date,snippet,body_text,body_html,seen,flagged,has_attach,size)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(account_id,folder,uid) DO UPDATE SET seen=excluded.seen, flagged=excluded.flagged`,
-		m.AccountID, m.Folder, m.UID, m.MessageID, m.Subject, m.From, m.To, m.Date.Unix(),
+	if m.FromName == "" && m.From != "" {
+		m.FromName, m.FromEmail = parseFrom(m.From)
+	}
+	_, err := s.db.Exec(`INSERT INTO messages(account_id,folder,uid,message_id,subject,from_addr,from_name,from_email,to_addr,date,snippet,body_text,body_html,seen,flagged,has_attach,size)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(account_id,folder,uid) DO UPDATE SET
+			message_id=excluded.message_id, subject=excluded.subject,
+			from_addr=excluded.from_addr, from_name=excluded.from_name,
+			from_email=excluded.from_email, to_addr=excluded.to_addr,
+			date=CASE WHEN excluded.date>0 THEN excluded.date ELSE messages.date END,
+			snippet=excluded.snippet, body_text=excluded.body_text,
+			body_html=excluded.body_html, seen=excluded.seen,
+			flagged=excluded.flagged, has_attach=excluded.has_attach, size=excluded.size`,
+		m.AccountID, m.Folder, m.UID, m.MessageID, m.Subject, m.From, m.FromName, m.FromEmail, m.To, m.Date.Unix(),
 		m.Snippet, m.BodyText, m.BodyHTML, b2i(m.Seen), b2i(m.Flagged), b2i(m.HasAttach), m.Size)
 	return err
 }
@@ -203,11 +272,13 @@ func b2i(b bool) int {
 }
 
 type ListOptions struct {
-	AccountID  int64 // 0 = all
-	UnseenOnly bool
-	Query      string
-	Limit      int
-	Offset     int
+	AccountID   int64 // 0 = all
+	UnseenOnly  bool
+	FlaggedOnly bool
+	AttachOnly  bool
+	Query       string
+	Limit       int
+	Offset      int
 }
 
 func (s *Store) ListMessages(o ListOptions) ([]*Message, error) {
@@ -223,6 +294,12 @@ func (s *Store) ListMessages(o ListOptions) ([]*Message, error) {
 	if o.UnseenOnly {
 		where = append(where, "m.seen=0")
 	}
+	if o.FlaggedOnly {
+		where = append(where, "m.flagged=1")
+	}
+	if o.AttachOnly {
+		where = append(where, "m.has_attach=1")
+	}
 	join := ""
 	if strings.TrimSpace(o.Query) != "" {
 		// FTS5 with LIKE fallback handled by caller retry; use LIKE for
@@ -231,12 +308,12 @@ func (s *Store) ListMessages(o ListOptions) ([]*Message, error) {
 		like := "%" + o.Query + "%"
 		args = append(args, like, like, like)
 	}
-	q := `SELECT m.id,m.account_id,a.email,m.folder,m.uid,m.message_id,m.subject,m.from_addr,m.to_addr,m.date,m.snippet,m.seen,m.flagged,m.has_attach,m.size
+	q := `SELECT m.id,m.account_id,a.email,m.folder,m.uid,m.message_id,m.subject,m.from_addr,m.from_name,m.from_email,m.to_addr,m.date,m.snippet,m.seen,m.flagged,m.has_attach,m.size
 		FROM messages m JOIN accounts a ON a.id=m.account_id ` + join
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
 	}
-	q += " ORDER BY m.date DESC LIMIT ? OFFSET ?"
+	q += " ORDER BY m.date DESC, m.id DESC LIMIT ? OFFSET ?"
 	args = append(args, o.Limit, o.Offset)
 	rows, err := s.db.Query(q, args...)
 	if err != nil {
@@ -248,7 +325,7 @@ func (s *Store) ListMessages(o ListOptions) ([]*Message, error) {
 		var m Message
 		var date int64
 		var seen, flagged, attach int
-		if err := rows.Scan(&m.ID, &m.AccountID, &m.AccountMail, &m.Folder, &m.UID, &m.MessageID, &m.Subject, &m.From, &m.To, &date, &m.Snippet, &seen, &flagged, &attach, &m.Size); err != nil {
+		if err := rows.Scan(&m.ID, &m.AccountID, &m.AccountMail, &m.Folder, &m.UID, &m.MessageID, &m.Subject, &m.From, &m.FromName, &m.FromEmail, &m.To, &date, &m.Snippet, &seen, &flagged, &attach, &m.Size); err != nil {
 			return nil, err
 		}
 		m.Date = time.Unix(date, 0)
@@ -262,9 +339,9 @@ func (s *Store) GetMessage(id int64) (*Message, error) {
 	var m Message
 	var date int64
 	var seen, flagged, attach int
-	err := s.db.QueryRow(`SELECT m.id,m.account_id,a.email,m.folder,m.uid,m.message_id,m.subject,m.from_addr,m.to_addr,m.date,m.snippet,m.body_text,m.body_html,m.seen,m.flagged,m.has_attach,m.size
+	err := s.db.QueryRow(`SELECT m.id,m.account_id,a.email,m.folder,m.uid,m.message_id,m.subject,m.from_addr,m.from_name,m.from_email,m.to_addr,m.date,m.snippet,m.body_text,m.body_html,m.seen,m.flagged,m.has_attach,m.size
 		FROM messages m JOIN accounts a ON a.id=m.account_id WHERE m.id=?`, id).
-		Scan(&m.ID, &m.AccountID, &m.AccountMail, &m.Folder, &m.UID, &m.MessageID, &m.Subject, &m.From, &m.To, &date, &m.Snippet, &m.BodyText, &m.BodyHTML, &seen, &flagged, &attach, &m.Size)
+		Scan(&m.ID, &m.AccountID, &m.AccountMail, &m.Folder, &m.UID, &m.MessageID, &m.Subject, &m.From, &m.FromName, &m.FromEmail, &m.To, &date, &m.Snippet, &m.BodyText, &m.BodyHTML, &seen, &flagged, &attach, &m.Size)
 	if err != nil {
 		return nil, err
 	}
@@ -288,6 +365,37 @@ func (s *Store) UnreadCount(accountID int64) (int, error) {
 		err = s.db.QueryRow(q).Scan(&n)
 	}
 	return n, err
+}
+
+// AccountUnreadCounts returns unread counts keyed by account ID.
+func (s *Store) AccountUnreadCounts() (map[int64]int, error) {
+	rows, err := s.db.Query(`SELECT account_id, COUNT(*) FROM messages WHERE seen=0 GROUP BY account_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]int{}
+	for rows.Next() {
+		var id int64
+		var n int
+		if err := rows.Scan(&id, &n); err != nil {
+			return nil, err
+		}
+		out[id] = n
+	}
+	return out, rows.Err()
+}
+
+// MessageCounts returns total/unread/flagged/attachment counts, optionally
+// scoped to one account (0 = all).
+func (s *Store) MessageCounts(accountID int64) (total, unread, flagged, attach int, err error) {
+	q := `SELECT COUNT(*), COALESCE(SUM(seen=0),0), COALESCE(SUM(flagged=1),0), COALESCE(SUM(has_attach=1),0) FROM messages`
+	if accountID > 0 {
+		err = s.db.QueryRow(q+` WHERE account_id=?`, accountID).Scan(&total, &unread, &flagged, &attach)
+	} else {
+		err = s.db.QueryRow(q).Scan(&total, &unread, &flagged, &attach)
+	}
+	return
 }
 
 // --- MCP tokens ---
