@@ -46,8 +46,8 @@ func TestMigrateV7ToV8(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store2.Close()
-	if v := store2.GetSettingDefault("schema_version", ""); v != "8" {
-		t.Errorf("schema_version = %q, want 8", v)
+	if v := store2.GetSettingDefault("schema_version", ""); v != "9" {
+		t.Errorf("schema_version = %q, want 9", v)
 	}
 	accounts, err := store2.ListAccounts()
 	if err != nil || len(accounts) != 1 || accounts[0].LastUID != 42 {

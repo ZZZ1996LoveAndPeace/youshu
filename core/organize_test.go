@@ -737,7 +737,7 @@ func TestMigrateV4ToV5(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store2.Close()
-	if v := store2.GetSettingDefault("schema_version", ""); v != "8" {
+	if v := store2.GetSettingDefault("schema_version", ""); v != "9" {
 		t.Errorf("schema=%q", v)
 	}
 	f, err := store2.GetFolder(acct.ID, "INBOX")

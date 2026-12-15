@@ -115,7 +115,31 @@ func (s *Store) migrate() error {
 	if err := s.migrateV7(); err != nil {
 		return err
 	}
-	return s.migrateV8()
+	if err := s.migrateV8(); err != nil {
+		return err
+	}
+	return s.migrateV9()
+}
+
+// migrateV9 (v0.9.1): adjustable history range after account setup.
+// accounts.history_backfill marks a widened range (cursor-0 syncs
+// skip already-stored UIDs); pop3_uidls.downloaded distinguishes
+// UIDLs actually downloaded (never re-fetch, even after local
+// deletion) from ones only history-filtered/baselined (forgotten
+// when the range widens so older mail can backfill). Columns are
+// added early in migrateV6Columns; here we backfill downloaded from
+// existing messages and stamp the schema version. Purely additive.
+func (s *Store) migrateV9() error {
+	if s.schemaVersionAtLeast(9) {
+		return nil
+	}
+	if _, err := s.db.Exec(`UPDATE pop3_uidls SET downloaded=1
+		WHERE EXISTS (SELECT 1 FROM messages
+			WHERE messages.account_id=pop3_uidls.account_id
+			AND messages.pop3_uidl=pop3_uidls.uidl)`); err != nil {
+		return fmt.Errorf("migrate v9: %w", err)
+	}
+	return s.SetSetting("schema_version", "9")
 }
 
 // schemaVersionAtLeast compares the stored schema_version numerically
@@ -199,6 +223,7 @@ func (s *Store) migrateV6Columns() error {
 		{"accounts", "pop3_security", `TEXT NOT NULL DEFAULT 'ssl'`},
 		{"accounts", "pop3_delete_policy", `TEXT NOT NULL DEFAULT 'never'`},
 		{"accounts", "last_new_mail_at", `INTEGER`},
+		{"accounts", "history_backfill", `INTEGER NOT NULL DEFAULT 0`},
 		{"messages", "pop3_uidl", `TEXT NOT NULL DEFAULT ''`},
 	}
 	for _, c := range cols {
@@ -219,6 +244,10 @@ func (s *Store) migrateV6Columns() error {
 		if _, err := s.db.Exec(q); err != nil {
 			return fmt.Errorf("migrate v6: %w", err)
 		}
+	}
+	// v9 column on the table just ensured above.
+	if err := addCol("pop3_uidls", "downloaded", `INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return err
 	}
 	return nil
 }
@@ -530,7 +559,7 @@ func normalizeInput(in *AccountInput) {
 	if in.SyncIntervalMin <= 0 {
 		in.SyncIntervalMin = 5
 	}
-	if in.HistoryRange == "" {
+	if !in.HistoryRange.Valid() {
 		in.HistoryRange = History90d
 	}
 }
@@ -570,6 +599,13 @@ func (s *Store) CreateAccountFull(in AccountInput) (*Account, error) {
 
 // UpdateAccount edits an account. Empty AuthCode keeps the stored one.
 // Changing the mailbox identity (email/host) resets the sync cursor.
+//
+// History range is adjustable here: widening it arms a backfill —
+// IMAP cursors reset to 0 so the next sync searches the wider window
+// (already-stored UIDs are skipped, see HistoryBackfill), and POP3
+// forgets UIDLs that were only history-filtered/baselined (never
+// ones actually downloaded). Narrowing deletes nothing local; it
+// only stops future backfill.
 func (s *Store) UpdateAccount(id int64, in AccountInput) (*Account, error) {
 	old, err := s.GetAccount(id)
 	if err != nil {
@@ -586,6 +622,8 @@ func (s *Store) UpdateAccount(id int64, in AccountInput) (*Account, error) {
 	if in.IdleEnabled != nil {
 		idle = *in.IdleEnabled
 	}
+	identityChanged := in.Email != old.Email || in.IMAPHost != old.IMAPHost || in.Protocol != old.Protocol
+	widened := in.HistoryRange.WiderThan(old.HistoryRange)
 	_, err = s.db.Exec(`UPDATE accounts SET email=?,display_name=?,provider=?,protocol=?,
 		imap_host=?,imap_port=?,imap_security=?,idle_enabled=?,
 		pop3_host=?,pop3_port=?,pop3_security=?,pop3_delete_policy=?,
@@ -603,6 +641,20 @@ func (s *Store) UpdateAccount(id int64, in AccountInput) (*Account, error) {
 	if err != nil {
 		return nil, err
 	}
+	if identityChanged {
+		// Stored UIDs belong to the old mailbox; a backfill skip
+		// would wrongly suppress the new mailbox's mail.
+		s.db.Exec(`UPDATE accounts SET history_backfill=0 WHERE id=?`, id)
+		s.db.Exec(`UPDATE folders SET last_uid=0 WHERE account_id=?`, id)
+	} else if widened {
+		// Arm backfill: reset IMAP cursors so the next sync searches
+		// the wider window (stored UIDs skipped, missing fetched);
+		// POP3 forgets filtered/baselined UIDLs so older mail is
+		// reconsidered under the new range. Downloaded UIDLs stay.
+		s.db.Exec(`UPDATE accounts SET last_uid=0, history_backfill=1 WHERE id=?`, id)
+		s.db.Exec(`UPDATE folders SET last_uid=0 WHERE account_id=?`, id)
+		s.db.Exec(`DELETE FROM pop3_uidls WHERE account_id=? AND downloaded=0`, id)
+	}
 	return s.GetAccount(id)
 }
 
@@ -616,7 +668,7 @@ func (s *Store) UpdateAccountSignature(id int64, signature, defaultBCC string) e
 func scanAccount(row interface{ Scan(...any) error }) (*Account, error) {
 	var a Account
 	var hr string
-	var idle int
+	var idle, backfill int
 	var lastSync, lastNewMail sql.NullInt64
 	var created int64
 	err := row.Scan(&a.ID, &a.Email, &a.DisplayName, &a.Provider, &a.Protocol,
@@ -624,11 +676,12 @@ func scanAccount(row interface{ Scan(...any) error }) (*Account, error) {
 		&a.POP3Host, &a.POP3Port, &a.POP3Security, &a.POP3DeletePolicy,
 		&a.SMTPHost, &a.SMTPPort, &a.SMTPSecurity,
 		&a.SyncIntervalMin, &a.Signature, &a.DefaultBCC,
-		&hr, &a.LastUID, &lastSync, &lastNewMail, &a.LastError, &created)
+		&hr, &a.LastUID, &lastSync, &lastNewMail, &a.LastError, &created, &backfill)
 	if err != nil {
 		return nil, err
 	}
 	a.IdleEnabled = idle == 1
+	a.HistoryBackfill = backfill == 1
 	a.HistoryRange = HistoryRange(hr)
 	a.CreatedAt = time.Unix(created, 0)
 	if lastSync.Valid {
@@ -642,7 +695,7 @@ func scanAccount(row interface{ Scan(...any) error }) (*Account, error) {
 	return &a, nil
 }
 
-const accountCols = `id,email,display_name,provider,protocol,imap_host,imap_port,imap_security,idle_enabled,pop3_host,pop3_port,pop3_security,pop3_delete_policy,smtp_host,smtp_port,smtp_security,sync_interval_min,signature,default_bcc,history_range,last_uid,last_sync_at,last_new_mail_at,last_error,created_at`
+const accountCols = `id,email,display_name,provider,protocol,imap_host,imap_port,imap_security,idle_enabled,pop3_host,pop3_port,pop3_security,pop3_delete_policy,smtp_host,smtp_port,smtp_security,sync_interval_min,signature,default_bcc,history_range,last_uid,last_sync_at,last_new_mail_at,last_error,created_at,history_backfill`
 
 func (s *Store) GetAccount(id int64) (*Account, error) {
 	return scanAccount(s.db.QueryRow(`SELECT `+accountCols+` FROM accounts WHERE id=?`, id))
@@ -779,9 +832,22 @@ func (s *Store) POP3SeenUIDLs(accountID int64) (map[string]bool, error) {
 	return out, rows.Err()
 }
 
-// RecordPOP3UIDL marks a UIDL as processed.
+// RecordPOP3UIDL marks a UIDL as processed without downloading
+// (history-filtered or baselined). Widening the history range
+// forgets these so the mail is reconsidered.
 func (s *Store) RecordPOP3UIDL(accountID int64, uidl string) error {
-	_, err := s.db.Exec(`INSERT OR IGNORE INTO pop3_uidls(account_id,uidl,first_seen_at) VALUES(?,?,?)`,
+	_, err := s.db.Exec(`INSERT OR IGNORE INTO pop3_uidls(account_id,uidl,first_seen_at,downloaded) VALUES(?,?,?,0)`,
+		accountID, uidl, time.Now().Unix())
+	return err
+}
+
+// RecordPOP3UIDLDownloaded marks a UIDL as downloaded (or otherwise
+// permanently handled: stored locally, already present by
+// Message-ID, unparseable). These are never forgotten, so mail is
+// never re-downloaded even after local deletion or range widening.
+func (s *Store) RecordPOP3UIDLDownloaded(accountID int64, uidl string) error {
+	_, err := s.db.Exec(`INSERT INTO pop3_uidls(account_id,uidl,first_seen_at,downloaded) VALUES(?,?,?,1)
+		ON CONFLICT(account_id,uidl) DO UPDATE SET downloaded=1`,
 		accountID, uidl, time.Now().Unix())
 	return err
 }

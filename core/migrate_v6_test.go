@@ -65,8 +65,8 @@ func TestMigrateV5ToV6(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store2.Close()
-	if v := store2.GetSettingDefault("schema_version", ""); v != "8" {
-		t.Errorf("schema=%q want 8", v)
+	if v := store2.GetSettingDefault("schema_version", ""); v != "9" {
+		t.Errorf("schema=%q want 9", v)
 	}
 	a, err := store2.GetAccount(acct.ID)
 	if err != nil {

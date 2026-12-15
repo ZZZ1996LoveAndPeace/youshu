@@ -9,10 +9,13 @@ import (
 // POP3 incremental sync (v0.6).
 //
 // Dedup key is the server UIDL, remembered in pop3_uidls even after
-// the local copy is deleted, so mail is never re-downloaded.
+// the local copy is deleted, so downloaded mail is never re-fetched.
 // History range applies on first contact: "new" baselines all
 // existing UIDLs without downloading; 30d/90d filter by message date
 // (TOP headers when the server supports it, else download-then-check).
+// Filtered/baselined UIDLs are recorded as not-downloaded; widening
+// the range later forgets exactly those, so older mail backfills
+// while downloaded mail (even locally deleted) never resurrects.
 // Default delete policy never touches the server copy; the explicit
 // after_download policy DELEs only messages stored locally in this
 // session, committed by the final QUIT.
@@ -88,7 +91,7 @@ func (s *Service) syncPOP3Account(acct *Account, initial bool) error {
 			// Unparseable mail: remember the UIDL so we don't retry
 			// it forever, but never delete the server copy.
 			log.Printf("pop3 %s: skip unparseable UIDL %s: %v", acct.Email, it.UIDL, err)
-			s.Store.RecordPOP3UIDL(acct.ID, it.UIDL)
+			s.Store.RecordPOP3UIDLDownloaded(acct.ID, it.UIDL)
 			continue
 		}
 		if hasSince && !m.Date.IsZero() && m.Date.Before(since) {
@@ -101,7 +104,7 @@ func (s *Service) syncPOP3Account(acct *Account, initial bool) error {
 		// Already have it (e.g. account switched IMAP→POP3): dedup
 		// by Message-ID, just remember the UIDL.
 		if s.Store.MessageIDExists(acct.ID, m.MessageID) {
-			s.Store.RecordPOP3UIDL(acct.ID, it.UIDL)
+			s.Store.RecordPOP3UIDLDownloaded(acct.ID, it.UIDL)
 			continue
 		}
 		m.AccountID = acct.ID
@@ -117,7 +120,7 @@ func (s *Service) syncPOP3Account(acct *Account, initial bool) error {
 		if err := s.Store.UpsertMessage(m); err != nil {
 			return err
 		}
-		if err := s.Store.RecordPOP3UIDL(acct.ID, it.UIDL); err != nil {
+		if err := s.Store.RecordPOP3UIDLDownloaded(acct.ID, it.UIDL); err != nil {
 			return err
 		}
 		newMsgs = append(newMsgs, m)
@@ -140,6 +143,17 @@ func (s *Service) finishPOP3Sync(acct *Account, newMsgs []*Message, initial bool
 		return err
 	}
 	if !initial {
+		if acct.HistoryBackfill {
+			// Backfilled history (dated before the account was
+			// added) is an import, not new mail: no rules/notify.
+			fresh := newMsgs[:0]
+			for _, m := range newMsgs {
+				if !m.Date.Before(acct.CreatedAt) {
+					fresh = append(fresh, m)
+				}
+			}
+			newMsgs = fresh
+		}
 		s.emitNewMail(acct, s.ApplyRulesToNewMail(acct, newMsgs))
 	}
 	return nil

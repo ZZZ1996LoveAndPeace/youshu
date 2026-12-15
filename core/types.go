@@ -11,7 +11,7 @@ import (
 )
 
 // Version is the current YouShu release version.
-const Version = "0.9.0"
+const Version = "0.9.1"
 
 // Receiving protocols.
 const (
@@ -29,7 +29,13 @@ const (
 	POP3DeleteAfterDownload = "after_download"
 )
 
-// HistoryRange selects how much history to sync when an account is added.
+// HistoryRange selects how much history to sync. Chosen when the
+// account is added and adjustable afterwards in the edit form:
+// widening backfills older mail on the next sync (deduped against
+// what is already stored); narrowing never deletes local mail, it
+// only stops future backfill. The window is anchored at the
+// account's creation time (Since(CreatedAt)); mail arriving after
+// setup always syncs regardless of the range.
 type HistoryRange string
 
 const (
@@ -38,6 +44,29 @@ const (
 	History30d HistoryRange = "30d"
 	HistoryNew HistoryRange = "new" // only mail arriving after setup
 )
+
+// Rank orders ranges by width (new < 30d < 90d < all); -1 if invalid.
+func (h HistoryRange) Rank() int {
+	switch h {
+	case HistoryNew:
+		return 0
+	case History30d:
+		return 1
+	case History90d:
+		return 2
+	case HistoryAll:
+		return 3
+	}
+	return -1
+}
+
+// Valid reports whether h is a known history range.
+func (h HistoryRange) Valid() bool { return h.Rank() >= 0 }
+
+// WiderThan reports whether h covers strictly more history than o.
+func (h HistoryRange) WiderThan(o HistoryRange) bool {
+	return h.Valid() && o.Valid() && h.Rank() > o.Rank()
+}
 
 func (h HistoryRange) Since(now time.Time) (time.Time, bool) {
 	switch h {
@@ -79,7 +108,11 @@ type Account struct {
 	Signature       string       `json:"signature,omitempty"`   // per-account outgoing signature (reserved for sending)
 	DefaultBCC      string       `json:"default_bcc,omitempty"` // per-account default BCC (reserved for sending)
 	HistoryRange    HistoryRange `json:"history_range"`
-	LastUID         uint32       `json:"last_uid"`
+	// HistoryBackfill is set when the range was widened after setup:
+	// cursor-0 syncs then skip UIDs already stored locally instead
+	// of re-downloading them (backfill only fetches what's missing).
+	HistoryBackfill bool   `json:"-"`
+	LastUID         uint32 `json:"last_uid"`
 	LastSyncAt      *time.Time   `json:"last_sync_at,omitempty"`
 	// LastNewMailAt is when a sync last brought genuinely new INBOX
 	// mail (for the sync-status display); nil if never since v0.6.

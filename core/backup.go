@@ -46,7 +46,7 @@ const backupManifestName = "manifest.json"
 const backupDBName = "youshu.db"
 
 // CurrentSchemaVersion is the schema this build migrates to.
-const CurrentSchemaVersion = 8
+const CurrentSchemaVersion = 9
 
 // BackupManifest describes one backup zip.
 type BackupManifest struct {

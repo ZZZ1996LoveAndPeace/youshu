@@ -842,13 +842,15 @@ document.getElementById('checkall').addEventListener('change',function(e){
 <option value="30" {{if eq .Form.SyncIntervalMin 30}}selected{{end}}>每 30 分钟</option>
 </select></div>
 </div>
-{{if not .Form.ID}}<label class="f">历史同步范围</label>
+<label class="f">收信历史范围</label>
 <select name="history_range">
 <option value="all" {{if eq .Form.HistoryRange "all"}}selected{{end}}>全部历史</option>
 <option value="90d" {{if eq .Form.HistoryRange "90d"}}selected{{end}}>最近 90 天</option>
 <option value="30d" {{if eq .Form.HistoryRange "30d"}}selected{{end}}>最近 30 天</option>
 <option value="new" {{if eq .Form.HistoryRange "new"}}selected{{end}}>仅新邮件</option>
-</select>{{else}}<input type="hidden" name="history_range" value="{{.Form.HistoryRange}}">{{end}}
+</select>
+<p class="muted">范围以添加账号的时间为基准；添加之后的新邮件始终同步。{{if .Form.ID}}<b>扩大范围</b>（如 30 天 → 全部）保存后会在下次同步补拉更早的历史邮件，已同步的不重复下载，补拉的旧邮件不触发新邮件提醒。
+<b>缩小范围</b>不会删除已同步到本地的邮件（服务器上的更不会动），只影响今后是否补拉更早的历史。{{end}}</p>
 <div id="idle-row">
 <div class="checkrow"><label>
 <input type="checkbox" name="idle_enabled" value="1" {{if .Form.IdleEnabled}}checked{{end}}>

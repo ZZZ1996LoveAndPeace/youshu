@@ -432,6 +432,22 @@ func (s *Service) syncFolder(c *IMAPClient, acct *Account, f *Folder) ([]*Messag
 
 	var newMsgs []*Message
 	maxUID := lastUID
+	if acct.HistoryBackfill && lastUID == 0 {
+		// History-range widening backfill: the search above covers
+		// the wider window; only fetch UIDs not already stored, so
+		// existing mail is neither re-downloaded nor duplicated.
+		// (Cursor still advances past skipped UIDs.)
+		missing := uids[:0]
+		for _, u := range uids {
+			if u > maxUID {
+				maxUID = u
+			}
+			if !s.Store.MessageExists(acct.ID, f.Name, u) {
+				missing = append(missing, u)
+			}
+		}
+		uids = missing
+	}
 	const batch = 50
 	for i := 0; i < len(uids); i += batch {
 		end := min(i+batch, len(uids))
@@ -463,7 +479,11 @@ func (s *Service) syncFolder(c *IMAPClient, acct *Account, f *Folder) ([]*Messag
 			}
 			existed := s.Store.MessageExists(acct.ID, f.Name, fm.UID)
 			if err := s.Store.UpsertMessage(m); err == nil && !existed {
-				newMsgs = append(newMsgs, m)
+				// Backfilled history (dated before the account was
+				// added) is an import, not new mail: no rules/notify.
+				if !(acct.HistoryBackfill && m.Date.Before(acct.CreatedAt)) {
+					newMsgs = append(newMsgs, m)
+				}
 			}
 			if fm.UID > maxUID {
 				maxUID = fm.UID
