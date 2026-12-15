@@ -13,7 +13,7 @@
 
 ```
 core/       Go 库：账号、IMAP 同步引擎、SQLite 存储、搜索。不感知平台。
-mcp/        MCP 服务层（streamable HTTP，Bearer token 三档：read/organize/send）
+mcp/        MCP 服务层（streamable HTTP，Bearer token 权限：mail:read/organize/send）
 web/        Web 界面（服务端渲染 + 少量 JS）
 server/     常驻服务入口：core+mcp+web 单二进制
 packaging/  各平台打包（fnos/ 飞牛 fpk，后续群晖/威联通/Docker/桌面/手机）
@@ -23,6 +23,24 @@ packaging/  各平台打包（fnos/ 飞牛 fpk，后续群晖/威联通/Docker/�
 当前 monorepo 单 Go module `github.com/youshu/youshu`。
 
 ## 更新日志
+
+### 0.3.0
+- 三栏独立滚动：整页固定 100vh，左导航/邮件列表/正文各自滚动，
+  长列表不再把设置入口顶到页面底部；账号/设置页同样左导航固定、
+  内容区独立滚动；窄屏单列保持可用
+- 设置中心：外观与阅读（主题跟随系统/浅/深、列表密度、打开自动
+  标已读、每页条数）/ 邮箱与签名（账号卡片、同步错误提示、独立
+  签名与默认密送）/ AI-MCP 接入 / 系统与诊断（版本、数据目录、
+  数据库大小、同步状态、全部同步）。不做内置 AI
+- 账号添加/编辑：服务商预设（QQ/网易/Gmail/腾讯企业/电信/阿里/
+  自定义，自动填 IMAP/SMTP）、显示名称、授权码获取指引、按账号
+  轮询间隔（1/5/15/30 分钟）、高级服务器参数、连接分步诊断
+  （DNS → TLS 握手与 greeting → 认证）
+- MCP Token 权限细化：查/读（mail:read）、整理标记
+  （mail:organize）、直接发信（mail:send，高危），生成后仅显示
+  一次并给出客户端 JSON 配置；记录最近使用；MCP 服务可开关；
+  旧三档 Token 自动映射权限、继续可用
+- 升级兼容：旧库自动迁移（schema v3），账号/邮件/Token 全部保留
 
 ### 0.2.0
 - 三栏界面：左导航（聚合/未读/星标/有附件、账号列表带未读徽标）+

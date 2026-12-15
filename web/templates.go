@@ -1,22 +1,29 @@
 package web
 
 import (
-	"fmt"
 	"hash/fnv"
 	"html/template"
 	"net/http"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/youshu/youshu/core"
 )
 
 var tmpl = template.Must(template.New("youshu").Funcs(template.FuncMap{
-	"date":     func(t time.Time) string { return t.Format("2006-01-02 15:04") },
-	"fulldate": func(t time.Time) string { return t.Format("2006年1月2日 15:04") },
-	"reltime":  relTime,
-	"initial":  initial,
-	"avatar":   avatarColor,
-	"sender":   senderName,
+	"date":          func(t time.Time) string { return t.Format("2006-01-02 15:04") },
+	"fulldate":      func(t time.Time) string { return t.Format("2006年1月2日 15:04") },
+	"reltime":       relTime,
+	"initial":       initial,
+	"avatar":        avatarColor,
+	"sender":        senderName,
+	"providerName":  func(id string) string { return core.ProviderByID(id).Name },
+	"historyLabel":  historyLabel,
+	"intervalLabel": intervalLabel,
+	"permLabel":     permLabel,
+	"hasPerm":       hasPerm,
+	"providerHint":  func(id string) string { return core.ProviderByID(id).AuthHint },
 }).Parse(layout + pages))
 
 func render(w http.ResponseWriter, name string, data map[string]any) {
@@ -24,9 +31,65 @@ func render(w http.ResponseWriter, name string, data map[string]any) {
 	if data == nil {
 		data = map[string]any{}
 	}
+	if _, ok := data["Prefs"]; !ok {
+		data["Prefs"] = prefs{Theme: "auto", Density: "comfortable", AutoMarkRead: true, PageSize: 50}
+	}
 	if err := tmpl.ExecuteTemplate(w, name, data); err != nil {
 		http.Error(w, err.Error(), 500)
 	}
+}
+
+func historyLabel(h core.HistoryRange) string {
+	switch h {
+	case core.HistoryAll:
+		return "全部历史"
+	case core.History30d:
+		return "最近 30 天"
+	case core.HistoryNew:
+		return "仅新邮件"
+	default:
+		return "最近 90 天"
+	}
+}
+
+func intervalLabel(min int) string {
+	if min <= 0 {
+		min = 5
+	}
+	return "每 " + itoa(min) + " 分钟"
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	s := ""
+	for n > 0 {
+		s = string(rune('0'+n%10)) + s
+		n /= 10
+	}
+	return s
+}
+
+func permLabel(p string) string {
+	switch p {
+	case core.PermMailRead:
+		return "查/读邮件"
+	case core.PermMailOrganize:
+		return "整理标记"
+	case core.PermMailSend:
+		return "直接发信（高危）"
+	}
+	return p
+}
+
+func hasPerm(perms []string, want string) bool {
+	for _, p := range perms {
+		if p == want {
+			return true
+		}
+	}
+	return false
 }
 
 // relTime renders list timestamps like mainstream mail clients.
@@ -76,38 +139,51 @@ func avatarColor(seed string) string {
 	return avatarPalette[h.Sum32()%uint32(len(avatarPalette))]
 }
 
-var _ = fmt.Sprintf
-
 const layout = `
-{{define "head"}}<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+{{define "head"}}<!DOCTYPE html><html lang="zh-CN" data-theme="{{.Prefs.Theme}}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>邮枢 YouShu</title>
 <style>
-:root{color-scheme:light dark;
+:root{color-scheme:light;
 --bg:#f4f1ea;--panel:#fffdf8;--panel2:#faf6ee;--fg:#23201b;--muted:#8a8175;
 --border:#e7dfd2;--accent:#0e7c66;--accent-fg:#fff;--hover:#f1eadd;--sel:#e3efe9;--unread-dot:#0e7c66;--badge:#0e7c66;
---chip:#efe8da;--danger:#c2410c;--shadow:0 1px 3px rgba(60,50,30,.08)}
-@media(prefers-color-scheme:dark){:root{
+--chip:#efe8da;--danger:#c2410c;--shadow:0 1px 3px rgba(60,50,30,.08);--input:#fff}
+@media(prefers-color-scheme:dark){:root[data-theme="auto"]{color-scheme:dark;
 --bg:#171512;--panel:#201d19;--panel2:#26221d;--fg:#ece5d8;--muted:#a2988a;
 --border:#38322a;--accent:#2ea88c;--hover:#2c2822;--sel:#22332c;
---chip:#322c24;--shadow:none}}
+--chip:#322c24;--shadow:none;--input:#26221d}}
+:root[data-theme="dark"]{color-scheme:dark;
+--bg:#171512;--panel:#201d19;--panel2:#26221d;--fg:#ece5d8;--muted:#a2988a;
+--border:#38322a;--accent:#2ea88c;--hover:#2c2822;--sel:#22332c;
+--chip:#322c24;--shadow:none;--input:#26221d}
 *{box-sizing:border-box}
+html,body{height:100%}
 body{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
-margin:0;color:var(--fg);background:var(--bg);font-size:15px}
+margin:0;color:var(--fg);background:var(--bg);font-size:15px;overflow:hidden}
 a{color:inherit;text-decoration:none}
 .muted{color:var(--muted);font-size:13px}.err{color:var(--danger)}.ok{color:var(--accent)}
-input,select,button{font:inherit}
+input,select,button,textarea{font:inherit}
 button{background:var(--accent);color:var(--accent-fg);border:0;border-radius:8px;
 cursor:pointer;padding:8px 16px}
 button.plain{background:transparent;color:var(--fg);border:1px solid var(--border);
 padding:6px 12px;border-radius:8px}
 button.plain:hover{background:var(--hover)}
+button.danger{background:transparent;color:var(--danger);border:1px solid var(--border);
+padding:6px 12px;border-radius:8px}
 form.inline{display:inline}
-input[type=text],input[type=email],input[type=password],input[type=search],select{
+input[type=text],input[type=email],input[type=password],input[type=search],input[type=number],select,textarea{
 padding:8px 10px;border:1px solid var(--border);border-radius:8px;
-background:var(--panel);color:var(--fg)}
-/* ---- three-pane shell ---- */
-.shell{display:grid;grid-template-columns:232px 380px 1fr;height:100vh;height:100dvh}
+background:var(--input);color:var(--fg)}
+textarea{width:100%;resize:vertical}
+label.f{display:block;margin:12px 0 4px;font-size:14px}
+code{background:var(--chip);padding:1px 6px;border-radius:5px;word-break:break-all}
+pre.code{background:var(--panel2);border:1px solid var(--border);border-radius:10px;
+padding:14px;overflow-x:auto;font-size:13px;line-height:1.55}
+/* ---- app shell: fixed viewport, each pane scrolls independently ---- */
+.shell{display:grid;grid-template-columns:232px 380px minmax(0,1fr);
+height:100vh;height:100dvh}
+.shell>*{min-height:0;min-width:0}
+.shell.settings{grid-template-columns:232px 208px minmax(0,1fr)}
 .nav{background:var(--panel2);border-right:1px solid var(--border);
 padding:16px 12px;display:flex;flex-direction:column;gap:2px;overflow-y:auto}
 .brand{font-size:20px;font-weight:700;padding:2px 10px 14px}
@@ -116,7 +192,7 @@ padding:16px 12px;display:flex;flex-direction:column;gap:2px;overflow-y:auto}
 .nav a.item:hover{background:var(--hover)}
 .nav a.item.active{background:var(--sel);font-weight:600}
 .nav .count{margin-left:auto;background:var(--badge);color:#fff;font-size:12px;
-border-radius:999px;padding:0 7px;line-height:18px}
+border-radius:999px;padding:0 7px;line-height:18px;flex:none}
 .nav .count.dim{background:var(--chip);color:var(--muted)}
 .nav h4{margin:16px 10px 6px;font-size:12px;color:var(--muted);font-weight:600}
 .nav .acct{display:flex;align-items:center;gap:8px;padding:7px 10px;border-radius:8px;
@@ -127,16 +203,15 @@ font-size:14px;word-break:break-all}
 .nav .spacer{flex:1}
 /* ---- list pane ---- */
 .listpane{background:var(--panel);border-right:1px solid var(--border);
-display:flex;flex-direction:column;min-width:0}
-.listhead{padding:14px 16px 10px;border-bottom:1px solid var(--border)}
+display:flex;flex-direction:column}
+.listhead{padding:14px 16px 10px;border-bottom:1px solid var(--border);flex:none}
 .listhead h2{margin:0 0 10px;font-size:18px}
 .searchrow{display:flex;gap:8px}.searchrow input{flex:1;min-width:0}
 .filters{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}
 .filters a{padding:4px 12px;border-radius:999px;background:var(--chip);font-size:13px}
 .filters a.active{background:var(--accent);color:var(--accent-fg)}
-.msglist{overflow-y:auto;flex:1}
-.msg{display:flex;gap:10px;padding:12px 16px;border-bottom:1px solid var(--border);
-position:relative}
+.msglist{overflow-y:auto;flex:1;min-height:0}
+.msg{display:flex;gap:10px;padding:12px 16px;border-bottom:1px solid var(--border)}
 .msg:hover{background:var(--hover)}
 .msg.sel{background:var(--sel)}
 .msg .avatar{width:38px;height:38px;border-radius:50%;color:#fff;flex:none;
@@ -151,13 +226,16 @@ display:flex;align-items:center;justify-content:center;font-weight:600;font-size
 text-overflow:ellipsis;margin-top:1px}
 .msg .udot{width:8px;height:8px;border-radius:50%;background:var(--unread-dot);
 flex:none;align-self:center}
+body.density-compact .msg{padding:7px 14px}
+body.density-compact .msg .avatar{width:30px;height:30px;font-size:13px}
+body.density-compact .msg .snip{display:none}
 .tag{display:inline-block;background:var(--chip);color:var(--muted);font-size:11px;
 border-radius:4px;padding:0 5px;margin-left:4px;vertical-align:1px}
-.pager{display:flex;gap:8px;align-items:center;justify-content:center;
+.pager{display:flex;gap:8px;align-items:center;justify-content:center;flex:none;
 padding:10px;border-top:1px solid var(--border);font-size:14px}
 .empty{padding:40px 20px;text-align:center;color:var(--muted)}
 /* ---- reading pane ---- */
-.readpane{overflow-y:auto;padding:20px 28px;background:var(--bg);min-width:0}
+.readpane{overflow-y:auto;padding:20px 28px;background:var(--bg)}
 .readcard{background:var(--panel);border:1px solid var(--border);border-radius:14px;
 box-shadow:var(--shadow);padding:22px 26px;max-width:860px;margin:0 auto}
 .readcard h2{margin:0 0 14px;font-size:21px;line-height:1.4}
@@ -170,34 +248,74 @@ display:flex;align-items:center;justify-content:center;font-weight:600;font-size
 iframe.bodyhtml{width:100%;height:65vh;border:0;background:#fff;border-radius:8px}
 .placeholder{height:100%;display:flex;align-items:center;justify-content:center;
 color:var(--muted)}
-/* ---- simple pages ---- */
-.simple{max-width:860px;margin:0 auto;padding:24px 20px}
+/* ---- settings center ---- */
+.subnav{background:var(--panel);border-right:1px solid var(--border);
+padding:18px 12px;overflow-y:auto}
+.subnav h3{margin:0 10px 12px;font-size:17px}
+.subnav a.item{display:flex;align-items:center;gap:8px;padding:9px 10px;border-radius:8px}
+.subnav a.item:hover{background:var(--hover)}
+.subnav a.item.active{background:var(--sel);font-weight:600;color:var(--accent)}
+.content{overflow-y:auto;padding:24px 28px;background:var(--bg)}
+.content .inner{max-width:880px;margin:0 auto}
+.content h2{margin:0 0 16px;font-size:20px}
 .card{background:var(--panel);border:1px solid var(--border);border-radius:14px;
 box-shadow:var(--shadow);padding:20px 24px;margin-bottom:18px}
+.card h3{margin:0 0 8px}
+.acctcard .head{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.acctcard .head b{font-size:16px;word-break:break-all}
+.acctcard .actions{margin-left:auto;display:flex;gap:8px;flex-wrap:wrap}
+.badge{background:var(--sel);color:var(--accent);font-size:12px;font-weight:600;
+border-radius:6px;padding:2px 8px}
 table{width:100%;border-collapse:collapse}
 td,th{padding:9px 8px;border-bottom:1px solid var(--border);text-align:left;vertical-align:top}
-.authwrap{min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:20px}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:0 18px}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin:6px 0 4px}
+.chip{padding:6px 14px;border-radius:999px;background:var(--chip);cursor:pointer;
+border:0;color:var(--fg);font-size:14px}
+.chip.active{background:var(--accent);color:var(--accent-fg)}
+details.adv{margin-top:16px;border:1px solid var(--border);border-radius:10px;
+padding:12px 16px;background:var(--panel2)}
+details.adv summary{cursor:pointer;font-weight:600}
+.hint{background:var(--sel);border-radius:10px;padding:10px 14px;font-size:14px;margin-top:12px}
+.diag{margin-top:14px}
+.diag .step{display:flex;gap:10px;padding:9px 12px;border:1px solid var(--border);
+border-radius:10px;margin-bottom:8px;background:var(--panel2);font-size:14px}
+.diag .ms{margin-left:auto;color:var(--muted);flex:none}
+.checkrow{display:flex;gap:18px;flex-wrap:wrap;margin:10px 0}
+.checkrow label{display:flex;gap:6px;align-items:center}
+.radiorow{display:flex;gap:18px;flex-wrap:wrap;margin:8px 0}
+.radiorow label{display:flex;gap:6px;align-items:center}
+.authwrap{height:100dvh;overflow-y:auto;display:flex;align-items:center;justify-content:center;padding:20px}
 .authcard{background:var(--panel);border:1px solid var(--border);border-radius:16px;
 box-shadow:var(--shadow);padding:36px 40px;width:340px;max-width:100%}
 .authcard h2{margin:0 0 6px}.authcard input{width:100%;margin:12px 0}
 .authcard button{width:100%}
 /* ---- responsive ---- */
-@media(max-width:1100px){.shell{grid-template-columns:200px 320px 1fr}}
+@media(max-width:1100px){.shell{grid-template-columns:200px 320px minmax(0,1fr)}
+.shell.settings{grid-template-columns:200px 190px minmax(0,1fr)}}
 @media(max-width:820px){
-.shell{grid-template-columns:1fr;height:auto}
+.shell{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
 .nav{flex-direction:row;flex-wrap:wrap;align-items:center;border-right:0;
-border-bottom:1px solid var(--border);padding:10px}
+border-bottom:1px solid var(--border);padding:10px;overflow:visible}
 .nav h4,.nav .spacer{display:none}.brand{padding:2px 8px}
 .listpane{border-right:0}
+.shell:not(.reading) .readpane{display:none}
 .shell.reading .listpane{display:none}
 .readpane{padding:14px}
+.shell.settings{grid-template-columns:minmax(0,1fr);grid-template-rows:auto auto minmax(0,1fr)}
+.subnav{display:flex;gap:6px;align-items:center;overflow-x:auto;overflow-y:hidden;
+border-right:0;border-bottom:1px solid var(--border);padding:10px}
+.subnav h3{margin:0 6px 0 0;white-space:nowrap}
+.subnav a.item{white-space:nowrap}
+.content{padding:16px}
+.grid2{grid-template-columns:1fr}
 }
-</style></head><body>
+</style></head><body class="density-{{.Prefs.Density}}">
 {{end}}
 {{define "nav"}}
 <nav class="nav">
 <div class="brand">邮枢<small>YouShu</small></div>
-<a class="item {{if and (eq .View "all") (eq .AccountID 0)}}active{{end}}" href="/">📥 聚合收件箱
+<a class="item {{if and (eq .View "all") (eq .AccountID 0) (ne .Page "settings")}}active{{end}}" href="/">📥 聚合收件箱
 {{if .Counts.Unread}}<span class="count">{{.Counts.Unread}}</span>{{end}}</a>
 <a class="item {{if eq .View "unseen"}}active{{end}}" href="/?view=unseen">● 未读
 {{if .Counts.Unread}}<span class="count">{{.Counts.Unread}}</span>{{end}}</a>
@@ -212,30 +330,39 @@ border-bottom:1px solid var(--border);padding:10px}
 {{with index $.AcctUnread .ID}}{{if .}}<span class="count">{{.}}</span>{{end}}{{end}}</a>
 {{else}}<div class="muted" style="padding:4px 10px">还没有账号</div>{{end}}
 <div class="spacer"></div>
-<a class="item {{if eq .Page "accounts"}}active{{end}}" href="/accounts">⚙ 账号管理</a>
-<a class="item {{if eq .Page "settings"}}active{{end}}" href="/settings">🔑 MCP 设置</a>
+<a class="item {{if eq .Page "settings"}}active{{end}}" href="/settings">⚙ 设置中心</a>
 <a class="item" href="/logout">退出登录</a>
 </nav>
 {{end}}
+{{define "subnav"}}
+<aside class="subnav">
+<h3>设置中心</h3>
+<a class="item {{if eq .Section "appearance"}}active{{end}}" href="/settings">☀ 外观与阅读</a>
+<a class="item {{if eq .Section "accounts"}}active{{end}}" href="/settings/accounts">✉ 邮箱与签名</a>
+<a class="item {{if eq .Section "mcp"}}active{{end}}" href="/settings/mcp">✦ AI / MCP 接入</a>
+<a class="item {{if eq .Section "system"}}active{{end}}" href="/settings/system">ⓘ 系统与诊断</a>
+</aside>
+{{end}}
+{{define "flash"}}{{if .Error}}<p class="err">{{.Error}}</p>{{end}}{{if .OK}}<p class="ok">{{.OK}}</p>{{end}}{{end}}
 {{define "foot"}}</body></html>{{end}}
 `
 
 const pages = `
-{{define "login"}}{{template "head"}}
+{{define "login"}}{{template "head" .}}
 <div class="authwrap"><div class="authcard">
 <h2>邮枢</h2><p class="muted">人机共用的聚合邮箱</p>
 {{if .Error}}<p class="err">{{.Error}}</p>{{end}}
 <form method="post"><input type="password" name="password" placeholder="界面口令" autofocus required>
 <button>登录</button></form></div></div>{{template "foot"}}{{end}}
 
-{{define "setup"}}{{template "head"}}
+{{define "setup"}}{{template "head" .}}
 <div class="authwrap"><div class="authcard">
 <h2>首次设置</h2><p class="muted">设置界面登录口令（至少 6 位）。</p>
 {{if .Error}}<p class="err">{{.Error}}</p>{{end}}
 <form method="post"><input type="password" name="password" placeholder="新口令" autofocus required>
 <button>设置并进入</button></form></div></div>{{template "foot"}}{{end}}
 
-{{define "inbox"}}{{template "head"}}
+{{define "inbox"}}{{template "head" .}}
 <div class="shell{{if .M}} reading{{end}}">
 {{template "nav" .}}
 <section class="listpane">
@@ -265,7 +392,7 @@ const pages = `
 <span class="subj">{{if .Subject}}{{.Subject}}{{else}}(无主题){{end}}{{if eq $.AccountID 0}}<span class="tag">{{.AccountMail}}</span>{{end}}</span>
 <span class="snip">{{.Snippet}}</span>
 </span>{{if not .Seen}}<span class="udot"></span>{{end}}</a>
-{{else}}<div class="empty">暂无邮件。<br>先到「账号管理」添加邮箱，或换个筛选试试。</div>{{end}}
+{{else}}<div class="empty">暂无邮件。<br>先到「设置中心 → 邮箱与签名」添加邮箱，或换个筛选试试。</div>{{end}}
 </div>
 {{if or .PrevURL .NextURL}}<div class="pager">
 {{if .PrevURL}}<a href="{{.PrevURL}}">← 上一页</a>{{end}}
@@ -296,54 +423,309 @@ const pages = `
 </section>
 </div>{{template "foot"}}{{end}}
 
-{{define "accounts"}}{{template "head"}}
-<div class="shell" style="grid-template-columns:232px 1fr">
-{{template "nav" .}}
-<main class="simple" style="overflow-y:auto;width:100%">
-<h2>邮箱账号</h2>
-{{if .Error}}<p class="err">{{.Error}}</p>{{end}}{{if .OK}}<p class="ok">{{.OK}}</p>{{end}}
-<div class="card"><table><tr><th>邮箱</th><th>服务器</th><th>历史范围</th><th>上次同步</th><th>状态</th><th></th></tr>
-{{range .Accounts}}<tr><td>{{.Email}}</td><td class="muted">{{.IMAPHost}}:{{.IMAPPort}}</td>
-<td>{{.HistoryRange}}</td><td class="muted">{{if .LastSyncAt}}{{date .LastSyncAt}}{{else}}未同步{{end}}</td>
-<td class="err">{{.LastError}}</td>
-<td><form class="inline" method="post" action="/accounts/sync"><input type="hidden" name="id" value="{{.ID}}"><button class="plain">同步</button></form>
-<form class="inline" method="post" action="/accounts/delete" onsubmit="return confirm('删除该账号及其本地邮件？')">
-<input type="hidden" name="id" value="{{.ID}}"><button class="plain">删除</button></form></td></tr>
-{{else}}<tr><td colspan="6" class="muted">还没有账号。</td></tr>{{end}}</table></div>
-<div class="card"><h3>添加账号</h3>
-<form method="post" action="/accounts/add">
-<input name="email" type="email" placeholder="邮箱地址" required size="32"><br><br>
-<input name="auth_code" type="password" placeholder="授权码 / 应用专用密码" required size="32">
-<span class="muted">QQ/163 用授权码，Gmail 用应用专用密码；加密存储，不明文落盘</span><br><br>
-<select name="provider"><option value="">自动识别服务商</option>
-<option value="qq">QQ 邮箱</option><option value="163">163 邮箱</option>
-<option value="gmail">Gmail</option><option value="custom">自定义 IMAP</option></select>
-<input name="imap_host" placeholder="IMAP 服务器（自定义时填）" size="24">
-<input name="imap_port" placeholder="端口 993" size="8"><br><br>
-<label>历史同步范围 <select name="history_range">
-<option value="all">全部历史</option><option value="90d" selected>最近 90 天</option>
-<option value="30d">最近 30 天</option><option value="new">仅新邮件</option></select></label><br><br>
-<button>添加并同步</button></form></div>
-</main></div>{{template "foot"}}{{end}}
+{{define "settings_appearance"}}{{template "head" .}}
+<div class="shell settings">
+{{template "nav" .}}{{template "subnav" .}}
+<main class="content"><div class="inner">
+<h2>外观与阅读</h2>
+{{template "flash" .}}
+<div class="card">
+<form method="post" action="/settings/appearance">
+<label class="f"><b>主题</b></label>
+<div class="radiorow">
+<label><input type="radio" name="theme" value="auto" {{if eq .Prefs.Theme "auto"}}checked{{end}}> 跟随系统</label>
+<label><input type="radio" name="theme" value="light" {{if eq .Prefs.Theme "light"}}checked{{end}}> 浅色</label>
+<label><input type="radio" name="theme" value="dark" {{if eq .Prefs.Theme "dark"}}checked{{end}}> 深色</label>
+</div>
+<label class="f"><b>邮件列表密度</b></label>
+<div class="radiorow">
+<label><input type="radio" name="density" value="comfortable" {{if eq .Prefs.Density "comfortable"}}checked{{end}}> 舒适（显示摘要）</label>
+<label><input type="radio" name="density" value="compact" {{if eq .Prefs.Density "compact"}}checked{{end}}> 紧凑</label>
+</div>
+<label class="f"><b>阅读</b></label>
+<div class="checkrow">
+<label><input type="checkbox" name="auto_mark_read" value="1" {{if .Prefs.AutoMarkRead}}checked{{end}}>
+打开邮件自动标为已读（同步回邮箱服务器）</label>
+</div>
+<label class="f"><b>每页邮件条数</b></label>
+<select name="page_size">
+<option value="20" {{if eq .Prefs.PageSize 20}}selected{{end}}>20 条</option>
+<option value="50" {{if eq .Prefs.PageSize 50}}selected{{end}}>50 条</option>
+<option value="100" {{if eq .Prefs.PageSize 100}}selected{{end}}>100 条</option>
+</select>
+<p style="margin-top:20px"><button>保存设置</button></p>
+</form>
+</div>
+</div></main></div>{{template "foot"}}{{end}}
 
-{{define "settings"}}{{template "head"}}
-<div class="shell" style="grid-template-columns:232px 1fr">
-{{template "nav" .}}
-<main class="simple" style="overflow-y:auto;width:100%">
-<h2>MCP Token</h2>
-<p class="muted">MCP 地址：<code>/mcp</code>（streamable HTTP，Bearer token）。权限分档：read 只读 / organize 可整理（标记已读等）/ send 可发信（预留）。</p>
-{{if .NewToken}}<p class="ok">新 token（只显示一次，请保存）：<code>{{.NewToken}}</code></p>{{end}}
-<div class="card"><table><tr><th>名称</th><th>权限</th><th>创建时间</th><th></th></tr>
-{{range .Tokens}}<tr><td>{{.Name}}</td><td>{{.Scope}}</td><td class="muted">{{date .CreatedAt}}</td>
-<td><form class="inline" method="post" action="/settings/token/delete">
-<input type="hidden" name="id" value="{{.ID}}"><button class="plain">吊销</button></form></td></tr>
-{{else}}<tr><td colspan="4" class="muted">暂无 token。</td></tr>{{end}}</table></div>
-<div class="card"><h3>新建 token</h3>
-<form method="post" action="/settings/token">
-<input name="name" placeholder="名称，如 muse" required>
-<select name="scope"><option value="read">read 只读</option>
-<option value="organize" selected>organize 可整理</option>
-<option value="send">send 可发信</option></select>
-<button>生成</button></form></div>
-</main></div>{{template "foot"}}{{end}}
+{{define "settings_accounts"}}{{template "head" .}}
+<div class="shell settings">
+{{template "nav" .}}{{template "subnav" .}}
+<main class="content"><div class="inner">
+<h2>邮箱账号与独立签名
+<a href="/settings/accounts/edit" style="float:right"><button type="button">+ 添加邮箱</button></a></h2>
+{{template "flash" .}}
+{{range .Accounts}}
+<div class="card acctcard">
+<div class="head">
+<b>{{.Email}}</b><span class="badge">{{if eq .Protocol "pop3"}}POP3{{else}}IMAP{{end}}</span>
+<span class="muted">{{providerName .Provider}}{{if .DisplayName}} · 发件人「{{.DisplayName}}」{{end}}</span>
+<span class="actions">
+<form class="inline" method="post" action="/settings/accounts/sync">
+<input type="hidden" name="id" value="{{.ID}}"><button class="plain">同步</button></form>
+<a href="/settings/accounts/edit?id={{.ID}}"><button class="plain" type="button">编辑</button></a>
+<form class="inline" method="post" action="/settings/accounts/delete"
+ onsubmit="return confirm('删除该账号及其本地邮件？服务器上的邮件不受影响。')">
+<input type="hidden" name="id" value="{{.ID}}"><button class="danger">删除</button></form>
+</span></div>
+<p class="muted" style="margin:8px 0 0">{{.Email}} · 上次同步：{{if .LastSyncAt}}{{date .LastSyncAt}}{{else}}尚未同步{{end}}
+· {{intervalLabel .SyncIntervalMin}}轮询 · 历史范围 {{historyLabel .HistoryRange}}</p>
+{{if .LastError}}<p class="err" style="margin:6px 0 0">⚠ {{.LastError}}</p>{{end}}
+<form method="post" action="/settings/accounts/signature" style="margin-top:14px">
+<input type="hidden" name="id" value="{{.ID}}">
+<label class="f">专属发件签名与默认密送（BCC）<span class="muted">（发信功能上线后生效）</span></label>
+<textarea name="signature" rows="3" placeholder="发件签名，例如：此致敬礼，张三">{{.Signature}}</textarea>
+<div style="display:flex;gap:10px;margin-top:10px;flex-wrap:wrap">
+<input type="text" name="default_bcc" value="{{.DefaultBCC}}" style="flex:1;min-width:220px"
+ placeholder="此账号专属默认密送邮箱（留空则不密送，多个以逗号分隔）">
+<button class="plain">保存账号设置</button></div>
+</form>
+</div>
+{{else}}<div class="card"><p class="muted">还没有账号，点右上角「添加邮箱」开始。</p></div>{{end}}
+</div></main></div>{{template "foot"}}{{end}}
+
+{{define "account_form"}}{{template "head" .}}
+<div class="shell settings">
+{{template "nav" .}}{{template "subnav" .}}
+<main class="content"><div class="inner">
+<h2>{{if .Form.ID}}编辑邮箱账号{{else}}添加邮箱账号{{end}}</h2>
+<p class="muted">输入邮箱地址自动匹配服务商参数，保存前会先验证登录；支持连接分步诊断。</p>
+{{template "flash" .}}
+<div class="card">
+<form method="post" action="/settings/accounts/save" id="acctform">
+<input type="hidden" name="id" value="{{.Form.ID}}">
+<label class="f">常用服务商</label>
+<div class="chips" id="providerchips">
+{{range .Providers}}<button type="button" class="chip{{if eq .ID $.Form.Provider}} active{{end}}"
+ data-provider="{{.ID}}" data-imap-host="{{.IMAPHost}}" data-imap-port="{{.IMAPPort}}"
+ data-smtp-host="{{.SMTPHost}}" data-smtp-port="{{.SMTPPort}}" data-hint="{{.AuthHint}}">{{.Name}}</button>{{end}}
+</div>
+<label class="f">邮箱地址</label>
+<input type="email" name="email" id="f-email" value="{{.Form.Email}}" required style="width:100%"
+ placeholder="you@example.com" autocomplete="off">
+<div class="grid2">
+<div><label class="f">服务商</label>
+<select name="provider" id="f-provider" style="width:100%">
+{{range .Providers}}<option value="{{.ID}}" {{if eq .ID $.Form.Provider}}selected{{end}}>{{.Name}}</option>{{end}}
+</select></div>
+<div><label class="f">显示名称（发件人名）</label>
+<input type="text" name="display_name" value="{{.Form.DisplayName}}" style="width:100%" placeholder="例如：张三"></div>
+</div>
+<div class="hint" id="authhint">如何获取授权码 / 专用密码：{{providerHint .Form.Provider}}</div>
+<label class="f">授权码 / 密码{{if .Form.ID}}（留空则保持不变）{{end}}</label>
+<input type="password" name="auth_code" id="f-auth" style="width:100%" autocomplete="new-password"
+ placeholder="{{if .Form.ID}}••••••••（留空保持不变）{{else}}授权码 / 应用专用密码（不是登录密码）{{end}}"
+ {{if not .Form.ID}}required{{end}}>
+<p class="muted">授权码加密存储（AES-256-GCM），不明文落盘。</p>
+<div class="grid2">
+<div><label class="f">收信协议</label>
+<select name="protocol" style="width:100%">
+<option value="imap" selected>IMAP（多端同步文件夹）</option>
+<option value="pop3" disabled>POP3（即将支持）</option>
+</select></div>
+<div><label class="f">轮询同步间隔</label>
+<select name="sync_interval_min" style="width:100%">
+<option value="1" {{if eq .Form.SyncIntervalMin 1}}selected{{end}}>每 1 分钟</option>
+<option value="5" {{if eq .Form.SyncIntervalMin 5}}selected{{end}}>每 5 分钟</option>
+<option value="15" {{if eq .Form.SyncIntervalMin 15}}selected{{end}}>每 15 分钟</option>
+<option value="30" {{if eq .Form.SyncIntervalMin 30}}selected{{end}}>每 30 分钟</option>
+</select></div>
+</div>
+{{if not .Form.ID}}<label class="f">历史同步范围</label>
+<select name="history_range">
+<option value="all" {{if eq .Form.HistoryRange "all"}}selected{{end}}>全部历史</option>
+<option value="90d" {{if eq .Form.HistoryRange "90d"}}selected{{end}}>最近 90 天</option>
+<option value="30d" {{if eq .Form.HistoryRange "30d"}}selected{{end}}>最近 30 天</option>
+<option value="new" {{if eq .Form.HistoryRange "new"}}selected{{end}}>仅新邮件</option>
+</select>{{else}}<input type="hidden" name="history_range" value="{{.Form.HistoryRange}}">{{end}}
+<details class="adv">
+<summary>高级服务器参数</summary>
+<div class="grid2">
+<div><label class="f">收信主机（IMAP）</label>
+<input type="text" name="imap_host" id="f-imap-host" value="{{.Form.IMAPHost}}" style="width:100%"></div>
+<div style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px">
+<div><label class="f">端口</label>
+<input type="number" name="imap_port" id="f-imap-port" value="{{.Form.IMAPPort}}" style="width:100%"></div>
+<div><label class="f">加密</label>
+<select name="imap_security" style="width:100%">
+<option value="ssl" {{if eq .Form.IMAPSecurity "ssl"}}selected{{end}}>SSL/TLS</option>
+<option value="starttls" disabled>STARTTLS（即将支持）</option>
+<option value="none" disabled>无加密（不建议）</option>
+</select></div></div>
+<div><label class="f">SMTP 主机（发信用，预留）</label>
+<input type="text" name="smtp_host" id="f-smtp-host" value="{{.Form.SMTPHost}}" style="width:100%"></div>
+<div style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px">
+<div><label class="f">端口</label>
+<input type="number" name="smtp_port" id="f-smtp-port" value="{{.Form.SMTPPort}}" style="width:100%"></div>
+<div><label class="f">加密</label>
+<select name="smtp_security" style="width:100%">
+<option value="ssl" {{if eq .Form.SMTPSecurity "ssl"}}selected{{end}}>SSL/TLS</option>
+<option value="starttls" {{if eq .Form.SMTPSecurity "starttls"}}selected{{end}}>STARTTLS</option>
+<option value="none" {{if eq .Form.SMTPSecurity "none"}}selected{{end}}>无加密</option>
+</select></div></div>
+</div>
+</details>
+<div id="diagresult" class="diag"></div>
+<p style="display:flex;gap:10px;margin-top:20px;flex-wrap:wrap">
+<button type="button" class="plain" id="diagbtn">🔍 连接诊断</button>
+<span style="flex:1"></span>
+<a href="/settings/accounts"><button type="button" class="plain">取消</button></a>
+<button>{{if .Form.ID}}保存修改{{else}}添加并同步{{end}}</button>
+</p>
+</form>
+</div>
+</div></main></div>
+<script>
+(function(){
+var chips=document.querySelectorAll('#providerchips .chip');
+var sel=document.getElementById('f-provider');
+function apply(chip){
+  chips.forEach(function(c){c.classList.toggle('active',c===chip)});
+  sel.value=chip.dataset.provider;
+  if(chip.dataset.imapHost){document.getElementById('f-imap-host').value=chip.dataset.imapHost;
+    document.getElementById('f-imap-port').value=chip.dataset.imapPort;}
+  if(chip.dataset.smtpHost){document.getElementById('f-smtp-host').value=chip.dataset.smtpHost;
+    document.getElementById('f-smtp-port').value=chip.dataset.smtpPort;}
+  document.getElementById('authhint').textContent='如何获取授权码 / 专用密码：'+chip.dataset.hint;
+}
+chips.forEach(function(c){c.addEventListener('click',function(){apply(c)})});
+sel.addEventListener('change',function(){
+  chips.forEach(function(c){if(c.dataset.provider===sel.value)apply(c)});
+});
+var domainMap={'qq.com':'qq','foxmail.com':'qq','163.com':'163','126.com':'163',
+'yeah.net':'163','gmail.com':'gmail','googlemail.com':'gmail','189.cn':'telecom'};
+document.getElementById('f-email').addEventListener('change',function(e){
+  var d=e.target.value.split('@')[1];
+  if(d&&domainMap[d.toLowerCase()]){
+    chips.forEach(function(c){if(c.dataset.provider===domainMap[d.toLowerCase()])apply(c)});
+  }
+});
+document.getElementById('diagbtn').addEventListener('click',function(){
+  var btn=this,box=document.getElementById('diagresult');
+  btn.disabled=true;btn.textContent='诊断中…';
+  box.innerHTML='<p class="muted">正在分步诊断（DNS → TLS 握手与 greeting → 认证）…</p>';
+  fetch('/settings/accounts/diagnose',{method:'POST',
+    body:new URLSearchParams(new FormData(document.getElementById('acctform')))})
+  .then(function(r){return r.json()})
+  .then(function(data){
+    box.innerHTML=data.steps.map(function(s){
+      var icon=s.ok?'✅':'❌';
+      if(s.name==='auth'&&!s.ok&&s.detail.indexOf('跳过')>=0)icon='⏭';
+      return '<div class="step"><span>'+icon+'</span><span><b>'+s.label+'</b><br>'+
+        '<span class="muted"></span></span><span class="ms">'+s.millis+' ms</span></div>';
+    }).join('');
+    var details=box.querySelectorAll('.step .muted');
+    data.steps.forEach(function(s,i){details[i].textContent=s.detail});
+  })
+  .catch(function(err){box.innerHTML='<p class="err">诊断请求失败：'+err+'</p>'})
+  .finally(function(){btn.disabled=false;btn.textContent='🔍 连接诊断'});
+});
+})();
+</script>
+{{template "foot"}}{{end}}
+
+{{define "settings_mcp"}}{{template "head" .}}
+<div class="shell settings">
+{{template "nav" .}}{{template "subnav" .}}
+<main class="content"><div class="inner">
+<h2>AI / MCP 接入</h2>
+{{template "flash" .}}
+<div class="card">
+<h3>MCP 服务（Streamable HTTP）</h3>
+<p class="muted">邮枢的 MCP 与界面共用同一端口，端点为 <code>/mcp</code>
+（例如 <code>http://&lt;NAS_IP&gt;:18787/mcp</code>），无需额外映射独立端口。
+客户端请求须携带 Bearer Token；关闭后所有 Token 立即失效（重新开启恢复）。</p>
+<form method="post" action="/settings/mcp/enabled">
+<div class="checkrow"><label>
+<input type="checkbox" name="mcp_enabled" value="1" {{if .MCPEnabled}}checked{{end}}>
+启用 MCP 服务 {{if .MCPEnabled}}<span class="ok">● 运行中</span>{{else}}<span class="err">● 已关闭</span>{{end}}
+</label></div>
+<button class="plain">保存</button>
+</form>
+</div>
+<div class="card">
+<h3>访问 Token 与权限控制</h3>
+<p class="muted">为每个 AI 客户端单独生成 Token，按需勾选权限；Token 只存哈希，
+生成后仅显示一次。给 AI 的权限越小越安全，防提示词注入越权。</p>
+{{if .NewToken}}
+<div class="hint">
+<p style="margin:0 0 8px"><b>请立即复制保存（仅显示一次）：</b><code>{{.NewToken}}</code></p>
+<pre class="code" id="clientjson">{{.ClientJSON}}</pre>
+<button type="button" class="plain" id="copyjson">复制客户端 JSON 配置</button>
+<span class="muted">把 &lt;NAS_IP&gt; 换成你的 NAS 地址。</span>
+</div>
+<script>
+document.getElementById('copyjson').addEventListener('click',function(){
+  var t=document.getElementById('clientjson').textContent;
+  if(navigator.clipboard){navigator.clipboard.writeText(t).then(function(){alert('已复制')})}
+  else{prompt('复制以下配置',t)}
+});
+</script>
+{{end}}
+<form method="post" action="/settings/token" style="margin-top:14px">
+<input type="text" name="name" placeholder="Token 名称，例如 Muse / Cursor" required style="width:100%">
+<div class="checkrow">
+<label><input type="checkbox" name="perm_mail_read" value="1" checked> 查/读邮件（mail:read）</label>
+<label><input type="checkbox" name="perm_mail_organize" value="1" checked> 整理标记（mail:organize）</label>
+<label><input type="checkbox" name="perm_mail_send" value="1"> 直接发信（高危 mail:send）</label>
+<label class="muted"><input type="checkbox" disabled> 读通讯录（contacts:read，暂未支持）</label>
+</div>
+<button style="width:100%">生成 Token</button>
+</form>
+</div>
+{{range .Tokens}}
+<div class="card" style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+<div style="flex:1;min-width:220px"><b>{{.Name}}</b>
+<div class="muted">权限：{{range $i,$p := .Permissions}}{{if $i}}、{{end}}{{permLabel $p}}（{{$p}}）{{end}}
+· 创建 {{date .CreatedAt}} · 最近使用：{{if .LastUsedAt}}{{date .LastUsedAt}}{{else}}未使用{{end}}</div></div>
+<form class="inline" method="post" action="/settings/token/delete"
+ onsubmit="return confirm('吊销该 Token？使用它的客户端将立即失去访问。')">
+<input type="hidden" name="id" value="{{.ID}}"><button class="danger">吊销</button></form>
+</div>
+{{else}}<div class="card"><p class="muted">暂无 Token。</p></div>{{end}}
+</div></main></div>{{template "foot"}}{{end}}
+
+{{define "settings_system"}}{{template "head" .}}
+<div class="shell settings">
+{{template "nav" .}}{{template "subnav" .}}
+<main class="content"><div class="inner">
+<h2>系统与诊断</h2>
+{{template "flash" .}}
+<div class="card">
+<h3>运行信息</h3>
+<table>
+<tr><td class="muted" style="width:180px">邮枢版本</td><td>{{.Version}}</td></tr>
+<tr><td class="muted">数据目录</td><td><code>{{.DataDir}}</code></td></tr>
+<tr><td class="muted">数据库大小</td><td>{{.DBSize}}（schema v{{.SchemaVersion}}）</td></tr>
+<tr><td class="muted">账号 / 邮件</td><td>{{len .Accounts}} 个账号 · 共 {{.Counts.Total}} 封 · 未读 {{.Counts.Unread}} · 星标 {{.Counts.Flagged}} · 有附件 {{.Counts.Attach}}</td></tr>
+</table>
+<form method="post" action="/settings/system/sync-all" style="margin-top:16px">
+<button>立即同步全部账号</button>
+<span class="muted">后台执行，稍后刷新查看各账号状态。</span></form>
+</div>
+<div class="card">
+<h3>各账号同步状态</h3>
+<table><tr><th>账号</th><th>上次同步</th><th>间隔</th><th>状态</th><th></th></tr>
+{{range .Accounts}}<tr>
+<td>{{.Email}}<div class="muted">{{.IMAPHost}}:{{.IMAPPort}}</div></td>
+<td class="muted">{{if .LastSyncAt}}{{date .LastSyncAt}}{{else}}尚未同步{{end}}</td>
+<td class="muted">{{intervalLabel .SyncIntervalMin}}</td>
+<td>{{if .LastError}}<span class="err">⚠ {{.LastError}}</span>{{else}}<span class="ok">正常</span>{{end}}</td>
+<td><form class="inline" method="post" action="/settings/accounts/sync">
+<input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="back" value="/settings/system">
+<button class="plain">同步</button></form></td></tr>
+{{else}}<tr><td colspan="5" class="muted">还没有账号。</td></tr>{{end}}
+</table>
+</div>
+</div></main></div>{{template "foot"}}{{end}}
 `

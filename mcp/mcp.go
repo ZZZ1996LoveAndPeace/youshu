@@ -1,9 +1,11 @@
 // Package mcp exposes YouShu core as an MCP (Model Context Protocol)
-// streamable-HTTP server with scoped bearer tokens:
+// streamable-HTTP server with permission-scoped bearer tokens:
 //
-//	read     – list/search/read
-//	organize – read + mark_read/mark_unread + sync
-//	send     – organize + (future) send/draft tools
+//	mail:read     – list/search/read
+//	mail:organize – mark_read/mark_unread + sync
+//	mail:send     – (future) send/draft tools, high risk
+//
+// Legacy read/organize/send scopes map onto these permissions.
 package mcp
 
 import (
@@ -30,24 +32,12 @@ func HashToken(token string) string {
 	return hex.EncodeToString(h[:])
 }
 
-// scopeRank orders scopes; a token may use tools at or below its rank.
-func scopeRank(scope string) int {
-	switch scope {
-	case "read":
-		return 1
-	case "organize":
-		return 2
-	case "send":
-		return 3
-	}
-	return 0
-}
-
-func (h *Handler) authScope(r *http.Request) (string, bool) {
+// authPermissions resolves the bearer token to its permission set.
+func (h *Handler) authPermissions(r *http.Request) (map[string]bool, bool) {
 	auth := r.Header.Get("Authorization")
 	token := strings.TrimPrefix(auth, "Bearer ")
 	if token == "" || token == auth {
-		return "", false
+		return nil, false
 	}
 	// Env-provided tokens (handy for packaging/first run).
 	for env, scope := range map[string]string{
@@ -56,11 +46,22 @@ func (h *Handler) authScope(r *http.Request) (string, bool) {
 		"YOUSHU_MCP_TOKEN_SEND":     "send",
 	} {
 		if v := os.Getenv(env); v != "" && v == token {
-			return scope, true
+			return permSet(core.ScopePermissions(scope)), true
 		}
 	}
-	scope, ok := h.svc.Store.MCPTokenScope(HashToken(token))
-	return scope, ok
+	perms, ok := h.svc.Store.MCPTokenPermissions(HashToken(token))
+	if !ok {
+		return nil, false
+	}
+	return permSet(perms), true
+}
+
+func permSet(perms []string) map[string]bool {
+	out := map[string]bool{}
+	for _, p := range perms {
+		out[p] = true
+	}
+	return out
 }
 
 type rpcRequest struct {
@@ -88,7 +89,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	scope, ok := h.authScope(r)
+	if h.svc.Store.GetSettingDefault("mcp_enabled", "1") != "1" {
+		http.Error(w, "mcp disabled in settings", http.StatusServiceUnavailable)
+		return
+	}
+	perms, ok := h.authPermissions(r)
 	if !ok {
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -107,17 +112,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeRPC(w, req.ID, map[string]any{
 			"protocolVersion": "2025-03-26",
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
-			"serverInfo":      map[string]any{"name": "youshu", "version": "0.2.0"},
-			"instructions":    "YouShu aggregated mailbox. Tools enforce the token scope (read/organize/send).",
+			"serverInfo":      map[string]any{"name": "youshu", "version": core.Version},
+			"instructions":    "YouShu aggregated mailbox. Tools enforce token permissions (mail:read / mail:organize / mail:send).",
 		})
 	case "notifications/initialized", "notifications/cancelled":
 		w.WriteHeader(http.StatusAccepted)
 	case "ping":
 		writeRPC(w, req.ID, map[string]any{})
 	case "tools/list":
-		writeRPC(w, req.ID, map[string]any{"tools": toolList(scope)})
+		writeRPC(w, req.ID, map[string]any{"tools": toolList(perms)})
 	case "tools/call":
-		h.callTool(w, req, scope)
+		h.callTool(w, req, perms)
 	default:
 		writeRPCError(w, req.ID, -32601, "method not found: "+req.Method)
 	}
@@ -127,7 +132,7 @@ type toolDef struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
 	InputSchema map[string]any `json:"inputSchema"`
-	scope       string
+	perm        string
 }
 
 func schema(props map[string]any, required ...string) map[string]any {
@@ -141,37 +146,37 @@ func schema(props map[string]any, required ...string) map[string]any {
 func prop(typ, desc string) map[string]any { return map[string]any{"type": typ, "description": desc} }
 
 var tools = []toolDef{
-	{"list_accounts", "List configured email accounts with unread counts.", schema(map[string]any{}), "read"},
+	{"list_accounts", "List configured email accounts with unread counts.", schema(map[string]any{}), core.PermMailRead},
 	{"list_messages", "List messages, newest first. Filter by account_id and unseen_only.", schema(map[string]any{
 		"account_id":  prop("integer", "account id, omit for all accounts"),
 		"unseen_only": prop("boolean", "only unread messages"),
 		"limit":       prop("integer", "max messages (default 50)"),
 		"offset":      prop("integer", "pagination offset"),
-	}), "read"},
+	}), core.PermMailRead},
 	{"search_messages", "Full-text search across subject, sender and body.", schema(map[string]any{
 		"query":       prop("string", "search keywords"),
 		"account_id":  prop("integer", "account id, omit for all accounts"),
 		"unseen_only": prop("boolean", "only unread messages"),
 		"limit":       prop("integer", "max messages (default 50)"),
-	}, "query"), "read"},
+	}, "query"), core.PermMailRead},
 	{"read_message", "Read one message including body text.", schema(map[string]any{
 		"message_id": prop("integer", "message id from list/search"),
-	}, "message_id"), "read"},
+	}, "message_id"), core.PermMailRead},
 	{"mark_read", "Mark a message as read; syncs \\Seen back to the mail server.", schema(map[string]any{
 		"message_id": prop("integer", "message id"),
-	}, "message_id"), "organize"},
+	}, "message_id"), core.PermMailOrganize},
 	{"mark_unread", "Mark a message as unread; syncs back to the mail server.", schema(map[string]any{
 		"message_id": prop("integer", "message id"),
-	}, "message_id"), "organize"},
+	}, "message_id"), core.PermMailOrganize},
 	{"sync_account", "Trigger an immediate sync for one account (or all when omitted).", schema(map[string]any{
 		"account_id": prop("integer", "account id, omit for all"),
-	}), "organize"},
+	}), core.PermMailOrganize},
 }
 
-func toolList(scope string) []map[string]any {
+func toolList(perms map[string]bool) []map[string]any {
 	var out []map[string]any
 	for _, t := range tools {
-		if scopeRank(scope) >= scopeRank(t.scope) {
+		if perms[t.perm] {
 			out = append(out, map[string]any{
 				"name": t.Name, "description": t.Description, "inputSchema": t.InputSchema,
 			})
@@ -188,7 +193,7 @@ func toolResult(w http.ResponseWriter, id json.RawMessage, payload any, isErr bo
 	})
 }
 
-func (h *Handler) callTool(w http.ResponseWriter, req rpcRequest, scope string) {
+func (h *Handler) callTool(w http.ResponseWriter, req rpcRequest, perms map[string]bool) {
 	var params struct {
 		Name      string         `json:"name"`
 		Arguments map[string]any `json:"arguments"`
@@ -207,8 +212,8 @@ func (h *Handler) callTool(w http.ResponseWriter, req rpcRequest, scope string) 
 		toolResult(w, req.ID, map[string]any{"error": "unknown tool: " + params.Name}, true)
 		return
 	}
-	if scopeRank(scope) < scopeRank(def.scope) {
-		toolResult(w, req.ID, map[string]any{"error": fmt.Sprintf("tool %s requires %s scope, token has %s", def.Name, def.scope, scope)}, true)
+	if !perms[def.perm] {
+		toolResult(w, req.ID, map[string]any{"error": fmt.Sprintf("tool %s requires permission %s", def.Name, def.perm)}, true)
 		return
 	}
 	args := params.Arguments

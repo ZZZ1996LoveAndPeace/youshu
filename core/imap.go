@@ -126,7 +126,7 @@ func (c *IMAPClient) Login(email, authCode string) error {
 		return fmt.Errorf("login failed (check auth code / app password): %w", err)
 	}
 	// RFC 2971 ID — required by NetEase, harmless elsewhere; ignore errors.
-	c.cmd(`ID ("name" "YouShu" "version" "0.2.0" "vendor" "YouShu")`)
+	c.cmd(`ID ("name" "YouShu" "version" "0.3.0" "vendor" "YouShu")`)
 	return nil
 }
 

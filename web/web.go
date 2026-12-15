@@ -7,7 +7,6 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
-	"html/template"
 	"net/http"
 	"net/url"
 	"os"
@@ -16,7 +15,6 @@ import (
 	"sync"
 
 	"github.com/youshu/youshu/core"
-	mcppkg "github.com/youshu/youshu/mcp"
 )
 
 type Handler struct {
@@ -71,17 +69,41 @@ func (h *Handler) newSession(w http.ResponseWriter) {
 func (h *Handler) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/", h.guard(h.inbox))
 	mux.HandleFunc("/message", h.guard(h.inbox))
-	mux.HandleFunc("/accounts", h.guard(h.accounts))
-	mux.HandleFunc("/accounts/add", h.guard(h.addAccount))
-	mux.HandleFunc("/accounts/delete", h.guard(h.deleteAccount))
-	mux.HandleFunc("/accounts/sync", h.guard(h.syncAccount))
 	mux.HandleFunc("/mark", h.guard(h.mark))
-	mux.HandleFunc("/settings", h.guard(h.settings))
+	// Settings center.
+	mux.HandleFunc("/settings", h.guard(h.settingsAppearance))
+	mux.HandleFunc("/settings/appearance", h.guard(h.saveAppearance))
+	mux.HandleFunc("/settings/accounts", h.guard(h.settingsAccounts))
+	mux.HandleFunc("/settings/accounts/edit", h.guard(h.accountFormPage))
+	mux.HandleFunc("/settings/accounts/save", h.guard(h.saveAccount))
+	mux.HandleFunc("/settings/accounts/diagnose", h.guard(h.diagnoseAccount))
+	mux.HandleFunc("/settings/accounts/signature", h.guard(h.saveSignature))
+	mux.HandleFunc("/settings/accounts/delete", h.guard(h.deleteAccount))
+	mux.HandleFunc("/settings/accounts/sync", h.guard(h.syncAccount))
+	mux.HandleFunc("/settings/mcp", h.guard(h.settingsMCP))
+	mux.HandleFunc("/settings/mcp/enabled", h.guard(h.saveMCPEnabled))
 	mux.HandleFunc("/settings/token", h.guard(h.createToken))
 	mux.HandleFunc("/settings/token/delete", h.guard(h.deleteToken))
+	mux.HandleFunc("/settings/system", h.guard(h.settingsSystem))
+	mux.HandleFunc("/settings/system/sync-all", h.guard(h.syncAll))
+	// Legacy paths (v0.2 bookmarks).
+	mux.HandleFunc("/accounts", h.guard(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/settings/accounts", http.StatusSeeOther)
+	}))
 	mux.HandleFunc("/login", h.login)
 	mux.HandleFunc("/setup", h.setup)
 	mux.HandleFunc("/logout", h.logout)
+}
+
+// render injects appearance prefs into every page.
+func (h *Handler) render(w http.ResponseWriter, name string, data map[string]any) {
+	if data == nil {
+		data = map[string]any{}
+	}
+	if _, ok := data["Prefs"]; !ok {
+		data["Prefs"] = h.loadPrefs()
+	}
+	render(w, name, data)
 }
 
 func (h *Handler) guard(next http.HandlerFunc) http.HandlerFunc {
@@ -106,7 +128,7 @@ func (h *Handler) setup(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodPost {
 		pw := r.FormValue("password")
 		if len(pw) < 6 {
-			render(w, "setup", map[string]any{"Error": "口令至少 6 位"})
+			h.render(w, "setup", map[string]any{"Error": "口令至少 6 位"})
 			return
 		}
 		h.svc.Store.SetSetting("admin_password_hash", hashPW(pw))
@@ -114,7 +136,7 @@ func (h *Handler) setup(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/", http.StatusSeeOther)
 		return
 	}
-	render(w, "setup", nil)
+	h.render(w, "setup", nil)
 }
 
 func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
@@ -126,10 +148,10 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/", http.StatusSeeOther)
 			return
 		}
-		render(w, "login", map[string]any{"Error": "口令错误"})
+		h.render(w, "login", map[string]any{"Error": "口令错误"})
 		return
 	}
-	render(w, "login", nil)
+	h.render(w, "login", nil)
 }
 
 func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
@@ -176,7 +198,7 @@ func (h *Handler) inbox(w http.ResponseWriter, r *http.Request) {
 	if page < 1 {
 		page = 1
 	}
-	const pageSize = 50
+	pageSize := h.loadPrefs().PageSize
 	msgs, err := h.svc.Store.ListMessages(core.ListOptions{
 		AccountID:   accountID,
 		UnseenOnly:  view == "unseen",
@@ -260,7 +282,7 @@ func (h *Handler) inbox(w http.ResponseWriter, r *http.Request) {
 	// Selected message for the reading pane.
 	if id, _ := strconv.ParseInt(q.Get("id"), 10, 64); id > 0 {
 		if m, err := h.svc.Store.GetMessage(id); err == nil {
-			if !m.Seen {
+			if !m.Seen && h.loadPrefs().AutoMarkRead {
 				// Opening a message marks it read (and syncs \Seen back).
 				// Local-first: even if the server sync fails (offline),
 				// opening the message marks it read in the UI; the next
@@ -295,7 +317,7 @@ func (h *Handler) inbox(w http.ResponseWriter, r *http.Request) {
 			data["SelfURL"] = "/?" + self.Encode()
 		}
 	}
-	render(w, "inbox", data)
+	h.render(w, "inbox", data)
 }
 
 func (h *Handler) mark(w http.ResponseWriter, r *http.Request) {
@@ -314,79 +336,6 @@ func (h *Handler) mark(w http.ResponseWriter, r *http.Request) {
 		back = "/"
 	}
 	http.Redirect(w, r, back, http.StatusSeeOther)
-}
-
-func (h *Handler) accounts(w http.ResponseWriter, r *http.Request) {
-	data := h.navData()
-	data["Page"] = "accounts"
-	data["Error"] = r.URL.Query().Get("err")
-	data["OK"] = r.URL.Query().Get("ok")
-	render(w, "accounts", data)
-}
-
-func (h *Handler) addAccount(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", 405)
-		return
-	}
-	port, _ := strconv.Atoi(r.FormValue("imap_port"))
-	_, err := h.svc.AddAccount(
-		r.FormValue("email"), r.FormValue("provider"),
-		strings.TrimSpace(r.FormValue("imap_host")), port,
-		r.FormValue("auth_code"), core.HistoryRange(r.FormValue("history_range")),
-	)
-	if err != nil {
-		http.Redirect(w, r, "/accounts?err="+template.URLQueryEscaper(err.Error()), http.StatusSeeOther)
-		return
-	}
-	http.Redirect(w, r, "/accounts?ok=账号已添加，正在后台同步", http.StatusSeeOther)
-}
-
-func (h *Handler) deleteAccount(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.ParseInt(r.FormValue("id"), 10, 64)
-	h.svc.Store.DeleteAccount(id)
-	http.Redirect(w, r, "/accounts", http.StatusSeeOther)
-}
-
-func (h *Handler) syncAccount(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.ParseInt(r.FormValue("id"), 10, 64)
-	go h.svc.SyncAccount(id)
-	http.Redirect(w, r, "/accounts?ok=已触发同步", http.StatusSeeOther)
-}
-
-func (h *Handler) settings(w http.ResponseWriter, r *http.Request) {
-	tokens, _ := h.svc.Store.ListMCPTokens()
-	data := h.navData()
-	data["Page"] = "settings"
-	data["Tokens"] = tokens
-	data["NewToken"] = r.URL.Query().Get("token")
-	render(w, "settings", data)
-}
-
-func (h *Handler) createToken(w http.ResponseWriter, r *http.Request) {
-	b := make([]byte, 24)
-	rand.Read(b)
-	token := "ys_" + hex.EncodeToString(b)
-	scope := r.FormValue("scope")
-	if scope != "read" && scope != "organize" && scope != "send" {
-		scope = "read"
-	}
-	name := r.FormValue("name")
-	if name == "" {
-		name = "mcp"
-	}
-	if err := h.svc.Store.CreateMCPToken(name, mcppkg.HashToken(token), scope); err != nil {
-		http.Error(w, err.Error(), 500)
-		return
-	}
-	// Shown once via query param on the settings page (local UI only).
-	http.Redirect(w, r, "/settings?token="+token, http.StatusSeeOther)
-}
-
-func (h *Handler) deleteToken(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.ParseInt(r.FormValue("id"), 10, 64)
-	h.svc.Store.DeleteMCPToken(id)
-	http.Redirect(w, r, "/settings", http.StatusSeeOther)
 }
 
 var _ = fmt.Sprintf

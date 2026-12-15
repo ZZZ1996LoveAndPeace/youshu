@@ -3,6 +3,7 @@ package core
 import (
 	"database/sql"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -11,8 +12,9 @@ import (
 )
 
 type Store struct {
-	db    *sql.DB
-	vault *Vault
+	db      *sql.DB
+	vault   *Vault
+	dataDir string
 }
 
 func OpenStore(dataDir string, vault *Vault) (*Store, error) {
@@ -22,7 +24,7 @@ func OpenStore(dataDir string, vault *Vault) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1) // sqlite: serialize writers
-	s := &Store{db: db, vault: vault}
+	s := &Store{db: db, vault: vault, dataDir: dataDir}
 	if err := s.migrate(); err != nil {
 		return nil, err
 	}
@@ -84,7 +86,10 @@ func (s *Store) migrate() error {
 		s.db.Exec(`CREATE TRIGGER IF NOT EXISTS msg_ad AFTER DELETE ON messages BEGIN
 			INSERT INTO messages_fts(messages_fts, rowid, subject, from_addr, body_text) VALUES('delete', old.id, old.subject, old.from_addr, old.body_text); END`)
 	}
-	return s.migrateV2()
+	if err := s.migrateV2(); err != nil {
+		return err
+	}
+	return s.migrateV3()
 }
 
 // migrateV2 (v0.2.0): sender name/address columns, snippet regeneration,
@@ -146,6 +151,76 @@ func (s *Store) migrateV2() error {
 	return s.SetSetting("schema_version", "2")
 }
 
+// migrateV3 (v0.3.0): richer account settings (display name, protocol,
+// SMTP preset fields, per-account sync interval, signature/default BCC)
+// and MCP token permissions + last-used tracking. Purely additive:
+// existing accounts, messages and tokens keep working; old tokens get
+// their permissions derived from the legacy scope column.
+func (s *Store) migrateV3() error {
+	addCol := func(table, col, decl string) error {
+		var n int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?`, table, col).Scan(&n); err != nil {
+			return err
+		}
+		if n == 0 {
+			if _, err := s.db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + col + ` ` + decl); err != nil {
+				return fmt.Errorf("migrate v3: %w", err)
+			}
+		}
+		return nil
+	}
+	cols := []struct{ table, col, decl string }{
+		{"accounts", "display_name", `TEXT NOT NULL DEFAULT ''`},
+		{"accounts", "protocol", `TEXT NOT NULL DEFAULT 'imap'`},
+		{"accounts", "imap_security", `TEXT NOT NULL DEFAULT 'ssl'`},
+		{"accounts", "smtp_host", `TEXT NOT NULL DEFAULT ''`},
+		{"accounts", "smtp_port", `INTEGER NOT NULL DEFAULT 465`},
+		{"accounts", "smtp_security", `TEXT NOT NULL DEFAULT 'ssl'`},
+		{"accounts", "sync_interval_min", `INTEGER NOT NULL DEFAULT 5`},
+		{"accounts", "signature", `TEXT NOT NULL DEFAULT ''`},
+		{"accounts", "default_bcc", `TEXT NOT NULL DEFAULT ''`},
+		{"mcp_tokens", "permissions", `TEXT NOT NULL DEFAULT ''`},
+		{"mcp_tokens", "last_used_at", `INTEGER`},
+	}
+	for _, c := range cols {
+		if err := addCol(c.table, c.col, c.decl); err != nil {
+			return err
+		}
+	}
+	if v, ok := s.GetSetting("schema_version"); ok && v >= "3" {
+		return nil
+	}
+	// Backfill SMTP presets for existing accounts (sending comes later,
+	// but the settings UI shows/edits them from v0.3).
+	accounts, err := s.ListAccounts()
+	if err != nil {
+		return err
+	}
+	for _, a := range accounts {
+		if a.SMTPHost == "" {
+			host, port := SMTPPreset(a.Provider, a.Email)
+			if _, err := s.db.Exec(`UPDATE accounts SET smtp_host=?, smtp_port=? WHERE id=?`, host, port, a.ID); err != nil {
+				return err
+			}
+		}
+	}
+	return s.SetSetting("schema_version", "3")
+}
+
+// DataDir returns the directory holding the database (for diagnostics).
+func (s *Store) DataDir() string { return s.dataDir }
+
+// DBSize returns the on-disk database size in bytes (main file + WAL).
+func (s *Store) DBSize() int64 {
+	var total int64
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if fi, err := os.Stat(filepath.Join(s.dataDir, "youshu.db"+suffix)); err == nil {
+			total += fi.Size()
+		}
+	}
+	return total
+}
+
 func (s *Store) Close() error { return s.db.Close() }
 
 // --- settings ---
@@ -156,6 +231,14 @@ func (s *Store) GetSetting(key string) (string, bool) {
 	return v, err == nil
 }
 
+// GetSettingDefault returns the setting or def when unset.
+func (s *Store) GetSettingDefault(key, def string) string {
+	if v, ok := s.GetSetting(key); ok && v != "" {
+		return v
+	}
+	return def
+}
+
 func (s *Store) SetSetting(key, value string) error {
 	_, err := s.db.Exec(`INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
 	return err
@@ -163,14 +246,61 @@ func (s *Store) SetSetting(key, value string) error {
 
 // --- accounts ---
 
+// normalizeInput fills defaults/presets on an AccountInput in place.
+func normalizeInput(in *AccountInput) {
+	in.Email = strings.TrimSpace(strings.ToLower(in.Email))
+	if in.Provider == "" {
+		in.Provider = GuessProvider(in.Email)
+	}
+	if in.Protocol == "" {
+		in.Protocol = "imap"
+	}
+	if in.IMAPHost == "" {
+		in.IMAPHost, in.IMAPPort = ProviderPreset(in.Provider, in.Email)
+	}
+	if in.IMAPPort == 0 {
+		in.IMAPPort = 993
+	}
+	if in.IMAPSecurity == "" {
+		in.IMAPSecurity = "ssl"
+	}
+	if in.SMTPHost == "" {
+		in.SMTPHost, in.SMTPPort = SMTPPreset(in.Provider, in.Email)
+	}
+	if in.SMTPPort == 0 {
+		in.SMTPPort = 465
+	}
+	if in.SMTPSecurity == "" {
+		in.SMTPSecurity = "ssl"
+	}
+	if in.SyncIntervalMin <= 0 {
+		in.SyncIntervalMin = 5
+	}
+	if in.HistoryRange == "" {
+		in.HistoryRange = History90d
+	}
+}
+
 func (s *Store) CreateAccount(email, provider, host string, port int, authCode string, hr HistoryRange) (*Account, error) {
-	enc, err := s.vault.Encrypt(authCode)
+	return s.CreateAccountFull(AccountInput{
+		Email: email, Provider: provider, IMAPHost: host, IMAPPort: port,
+		AuthCode: authCode, HistoryRange: hr,
+	})
+}
+
+// CreateAccountFull inserts an account with all v0.3 settings fields.
+func (s *Store) CreateAccountFull(in AccountInput) (*Account, error) {
+	normalizeInput(&in)
+	enc, err := s.vault.Encrypt(in.AuthCode)
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now()
-	res, err := s.db.Exec(`INSERT INTO accounts(email,provider,imap_host,imap_port,auth_code_enc,history_range,created_at) VALUES(?,?,?,?,?,?,?)`,
-		email, provider, host, port, enc, string(hr), now.Unix())
+	res, err := s.db.Exec(`INSERT INTO accounts(email,display_name,provider,protocol,imap_host,imap_port,imap_security,
+		smtp_host,smtp_port,smtp_security,sync_interval_min,signature,default_bcc,auth_code_enc,history_range,created_at)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		in.Email, in.DisplayName, in.Provider, in.Protocol, in.IMAPHost, in.IMAPPort, in.IMAPSecurity,
+		in.SMTPHost, in.SMTPPort, in.SMTPSecurity, in.SyncIntervalMin, in.Signature, in.DefaultBCC,
+		enc, string(in.HistoryRange), time.Now().Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -178,12 +308,53 @@ func (s *Store) CreateAccount(email, provider, host string, port int, authCode s
 	return s.GetAccount(id)
 }
 
+// UpdateAccount edits an account. Empty AuthCode keeps the stored one.
+// Changing the mailbox identity (email/host) resets the sync cursor.
+func (s *Store) UpdateAccount(id int64, in AccountInput) (*Account, error) {
+	old, err := s.GetAccount(id)
+	if err != nil {
+		return nil, err
+	}
+	normalizeInput(&in)
+	enc := ""
+	if in.AuthCode != "" {
+		if enc, err = s.vault.Encrypt(in.AuthCode); err != nil {
+			return nil, err
+		}
+	}
+	_, err = s.db.Exec(`UPDATE accounts SET email=?,display_name=?,provider=?,protocol=?,
+		imap_host=?,imap_port=?,imap_security=?,smtp_host=?,smtp_port=?,smtp_security=?,
+		sync_interval_min=?,signature=?,default_bcc=?,history_range=?,
+		auth_code_enc=CASE WHEN ?<>'' THEN ? ELSE auth_code_enc END,
+		last_uid=CASE WHEN email<>? OR imap_host<>? THEN 0 ELSE last_uid END
+		WHERE id=?`,
+		in.Email, in.DisplayName, in.Provider, in.Protocol,
+		in.IMAPHost, in.IMAPPort, in.IMAPSecurity, in.SMTPHost, in.SMTPPort, in.SMTPSecurity,
+		in.SyncIntervalMin, in.Signature, in.DefaultBCC, string(in.HistoryRange),
+		enc, enc, in.Email, in.IMAPHost, id)
+	if err != nil {
+		return nil, err
+	}
+	_ = old
+	return s.GetAccount(id)
+}
+
+// UpdateAccountSignature saves the per-account signature / default BCC
+// from the account-card quick form.
+func (s *Store) UpdateAccountSignature(id int64, signature, defaultBCC string) error {
+	_, err := s.db.Exec(`UPDATE accounts SET signature=?, default_bcc=? WHERE id=?`, signature, defaultBCC, id)
+	return err
+}
+
 func scanAccount(row interface{ Scan(...any) error }) (*Account, error) {
 	var a Account
 	var hr string
 	var lastSync sql.NullInt64
 	var created int64
-	err := row.Scan(&a.ID, &a.Email, &a.Provider, &a.IMAPHost, &a.IMAPPort, &hr, &a.LastUID, &lastSync, &a.LastError, &created)
+	err := row.Scan(&a.ID, &a.Email, &a.DisplayName, &a.Provider, &a.Protocol,
+		&a.IMAPHost, &a.IMAPPort, &a.IMAPSecurity, &a.SMTPHost, &a.SMTPPort, &a.SMTPSecurity,
+		&a.SyncIntervalMin, &a.Signature, &a.DefaultBCC,
+		&hr, &a.LastUID, &lastSync, &a.LastError, &created)
 	if err != nil {
 		return nil, err
 	}
@@ -196,7 +367,7 @@ func scanAccount(row interface{ Scan(...any) error }) (*Account, error) {
 	return &a, nil
 }
 
-const accountCols = `id,email,provider,imap_host,imap_port,history_range,last_uid,last_sync_at,last_error,created_at`
+const accountCols = `id,email,display_name,provider,protocol,imap_host,imap_port,imap_security,smtp_host,smtp_port,smtp_security,sync_interval_min,signature,default_bcc,history_range,last_uid,last_sync_at,last_error,created_at`
 
 func (s *Store) GetAccount(id int64) (*Account, error) {
 	return scanAccount(s.db.QueryRow(`SELECT `+accountCols+` FROM accounts WHERE id=?`, id))
@@ -399,9 +570,57 @@ func (s *Store) MessageCounts(accountID int64) (total, unread, flagged, attach i
 }
 
 // --- MCP tokens ---
+//
+// Permissions are fine-grained strings stored comma-separated:
+//   mail:read     list/search/read messages
+//   mail:organize mark read/unread, trigger sync
+//   mail:send     send/draft (high risk; tools land with sending)
+// Legacy tokens (pre-v0.3) have empty permissions and a scope of
+// read/organize/send; their effective permissions derive from scope.
+
+const (
+	PermMailRead     = "mail:read"
+	PermMailOrganize = "mail:organize"
+	PermMailSend     = "mail:send"
+)
+
+// ScopePermissions maps a legacy scope to its permission set.
+func ScopePermissions(scope string) []string {
+	switch scope {
+	case "read":
+		return []string{PermMailRead}
+	case "organize":
+		return []string{PermMailRead, PermMailOrganize}
+	case "send":
+		return []string{PermMailRead, PermMailOrganize, PermMailSend}
+	}
+	return nil
+}
+
+// PermissionsScope derives the legacy scope label from permissions
+// (kept in the scope column for display/back-compat).
+func PermissionsScope(perms []string) string {
+	has := map[string]bool{}
+	for _, p := range perms {
+		has[p] = true
+	}
+	switch {
+	case has[PermMailSend]:
+		return "send"
+	case has[PermMailOrganize]:
+		return "organize"
+	default:
+		return "read"
+	}
+}
 
 func (s *Store) CreateMCPToken(name, tokenHash, scope string) error {
-	_, err := s.db.Exec(`INSERT INTO mcp_tokens(name,token_hash,scope,created_at) VALUES(?,?,?,?)`, name, tokenHash, scope, time.Now().Unix())
+	return s.CreateMCPTokenWithPermissions(name, tokenHash, ScopePermissions(scope))
+}
+
+func (s *Store) CreateMCPTokenWithPermissions(name, tokenHash string, perms []string) error {
+	_, err := s.db.Exec(`INSERT INTO mcp_tokens(name,token_hash,scope,permissions,created_at) VALUES(?,?,?,?,?)`,
+		name, tokenHash, PermissionsScope(perms), strings.Join(perms, ","), time.Now().Unix())
 	return err
 }
 
@@ -411,15 +630,37 @@ func (s *Store) MCPTokenScope(tokenHash string) (string, bool) {
 	return scope, err == nil
 }
 
+// MCPTokenPermissions resolves a token hash to its effective permission
+// set and records last-used time. ok=false when the token is unknown.
+func (s *Store) MCPTokenPermissions(tokenHash string) (perms []string, ok bool) {
+	var scope, stored string
+	err := s.db.QueryRow(`SELECT scope, permissions FROM mcp_tokens WHERE token_hash=?`, tokenHash).Scan(&scope, &stored)
+	if err != nil {
+		return nil, false
+	}
+	s.db.Exec(`UPDATE mcp_tokens SET last_used_at=? WHERE token_hash=?`, time.Now().Unix(), tokenHash)
+	if strings.TrimSpace(stored) != "" {
+		for _, p := range strings.Split(stored, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				perms = append(perms, p)
+			}
+		}
+		return perms, true
+	}
+	return ScopePermissions(scope), true
+}
+
 type MCPTokenInfo struct {
-	ID        int64
-	Name      string
-	Scope     string
-	CreatedAt time.Time
+	ID          int64
+	Name        string
+	Scope       string
+	Permissions []string
+	CreatedAt   time.Time
+	LastUsedAt  *time.Time
 }
 
 func (s *Store) ListMCPTokens() ([]MCPTokenInfo, error) {
-	rows, err := s.db.Query(`SELECT id,name,scope,created_at FROM mcp_tokens ORDER BY id`)
+	rows, err := s.db.Query(`SELECT id,name,scope,permissions,created_at,last_used_at FROM mcp_tokens ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -427,11 +668,22 @@ func (s *Store) ListMCPTokens() ([]MCPTokenInfo, error) {
 	var out []MCPTokenInfo
 	for rows.Next() {
 		var t MCPTokenInfo
+		var stored string
 		var created int64
-		if err := rows.Scan(&t.ID, &t.Name, &t.Scope, &created); err != nil {
+		var lastUsed sql.NullInt64
+		if err := rows.Scan(&t.ID, &t.Name, &t.Scope, &stored, &created, &lastUsed); err != nil {
 			return nil, err
 		}
 		t.CreatedAt = time.Unix(created, 0)
+		if lastUsed.Valid {
+			lu := time.Unix(lastUsed.Int64, 0)
+			t.LastUsedAt = &lu
+		}
+		if strings.TrimSpace(stored) != "" {
+			t.Permissions = strings.Split(stored, ",")
+		} else {
+			t.Permissions = ScopePermissions(t.Scope)
+		}
 		out = append(out, t)
 	}
 	return out, rows.Err()

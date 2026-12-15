@@ -3,7 +3,13 @@
 // packaging/platform concerns (fnOS, desktop, mobile shells live elsewhere).
 package core
 
-import "time"
+import (
+	"strings"
+	"time"
+)
+
+// Version is the current YouShu release version.
+const Version = "0.3.0"
 
 // HistoryRange selects how much history to sync when an account is added.
 type HistoryRange string
@@ -29,16 +35,46 @@ func (h HistoryRange) Since(now time.Time) (time.Time, bool) {
 }
 
 type Account struct {
-	ID           int64        `json:"id"`
-	Email        string       `json:"email"`
-	Provider     string       `json:"provider"` // qq | 163 | gmail | custom
-	IMAPHost     string       `json:"imap_host"`
-	IMAPPort     int          `json:"imap_port"`
-	HistoryRange HistoryRange `json:"history_range"`
-	LastUID      uint32       `json:"last_uid"`
-	LastSyncAt   *time.Time   `json:"last_sync_at,omitempty"`
-	LastError    string       `json:"last_error,omitempty"`
-	CreatedAt    time.Time    `json:"created_at"`
+	ID           int64  `json:"id"`
+	Email        string `json:"email"`
+	DisplayName  string `json:"display_name,omitempty"` // sender name for outgoing mail
+	Provider     string `json:"provider"`               // qq | 163 | gmail | exmail | telecom | aliyun | custom
+	Protocol     string `json:"protocol"`               // imap (pop3 planned)
+	IMAPHost     string `json:"imap_host"`
+	IMAPPort     int    `json:"imap_port"`
+	IMAPSecurity string `json:"imap_security"` // ssl | starttls | none
+	SMTPHost     string `json:"smtp_host,omitempty"`
+	SMTPPort     int    `json:"smtp_port,omitempty"`
+	SMTPSecurity string `json:"smtp_security,omitempty"`
+	// SyncIntervalMin is the per-account polling interval in minutes.
+	SyncIntervalMin int          `json:"sync_interval_min"`
+	Signature       string       `json:"signature,omitempty"`   // per-account outgoing signature (reserved for sending)
+	DefaultBCC      string       `json:"default_bcc,omitempty"` // per-account default BCC (reserved for sending)
+	HistoryRange    HistoryRange `json:"history_range"`
+	LastUID         uint32       `json:"last_uid"`
+	LastSyncAt      *time.Time   `json:"last_sync_at,omitempty"`
+	LastError       string       `json:"last_error,omitempty"`
+	CreatedAt       time.Time    `json:"created_at"`
+}
+
+// AccountInput carries editable account fields from UI/API layers.
+// AuthCode empty on update means "keep the stored one".
+type AccountInput struct {
+	Email           string
+	DisplayName     string
+	Provider        string
+	Protocol        string
+	IMAPHost        string
+	IMAPPort        int
+	IMAPSecurity    string
+	SMTPHost        string
+	SMTPPort        int
+	SMTPSecurity    string
+	SyncIntervalMin int
+	Signature       string
+	DefaultBCC      string
+	HistoryRange    HistoryRange
+	AuthCode        string
 }
 
 type Message struct {
@@ -63,46 +99,121 @@ type Message struct {
 	Size        int       `json:"size"`
 }
 
-// ProviderPreset returns IMAP host/port for known providers.
-func ProviderPreset(provider, email string) (host string, port int) {
-	switch provider {
-	case "qq":
-		return "imap.qq.com", 993
-	case "163":
-		return "imap.163.com", 993
-	case "gmail":
-		return "imap.gmail.com", 993
-	}
-	// guess from domain
-	for i := len(email) - 1; i >= 0; i-- {
-		if email[i] == '@' {
-			domain := email[i+1:]
-			switch domain {
-			case "qq.com", "foxmail.com":
-				return "imap.qq.com", 993
-			case "163.com", "126.com", "yeah.net":
-				return "imap.163.com", 993
-			case "gmail.com", "googlemail.com":
-				return "imap.gmail.com", 993
-			}
-			return "imap." + domain, 993
-		}
-	}
-	return "", 993
+// Provider describes a known mail provider's server presets and the
+// auth-code guidance shown in the account form.
+type Provider struct {
+	ID           string
+	Name         string
+	IMAPHost     string
+	IMAPPort     int
+	IMAPSecurity string
+	SMTPHost     string
+	SMTPPort     int
+	SMTPSecurity string
+	AuthHint     string // how to obtain an auth code / app password
+	Domains      []string
 }
 
+// Providers is the preset list offered in the account form.
+var Providers = []Provider{
+	{ID: "qq", Name: "QQ 邮箱", IMAPHost: "imap.qq.com", IMAPPort: 993, IMAPSecurity: "ssl",
+		SMTPHost: "smtp.qq.com", SMTPPort: 465, SMTPSecurity: "ssl",
+		AuthHint: "QQ 邮箱网页版 → 设置 → 账户 → POP3/IMAP/SMTP 服务：开启服务后按提示短信验证，生成 16 位授权码（不是 QQ 密码）。",
+		Domains:  []string{"qq.com", "foxmail.com"}},
+	{ID: "163", Name: "网易邮箱", IMAPHost: "imap.163.com", IMAPPort: 993, IMAPSecurity: "ssl",
+		SMTPHost: "smtp.163.com", SMTPPort: 465, SMTPSecurity: "ssl",
+		AuthHint: "163 邮箱网页版 → 设置 → POP3/SMTP/IMAP：开启 IMAP 服务并设置客户端授权密码，授权码即该授权密码（不是登录密码）。126/yeah 域名会自动换用对应服务器。",
+		Domains:  []string{"163.com", "126.com", "yeah.net"}},
+	{ID: "gmail", Name: "Gmail", IMAPHost: "imap.gmail.com", IMAPPort: 993, IMAPSecurity: "ssl",
+		SMTPHost: "smtp.gmail.com", SMTPPort: 465, SMTPSecurity: "ssl",
+		AuthHint: "Google 账号 → 安全 → 两步验证 → 应用专用密码：为「邮件」生成 16 位应用专用密码；同时在 Gmail 设置里开启 IMAP。",
+		Domains:  []string{"gmail.com", "googlemail.com"}},
+	{ID: "exmail", Name: "腾讯企业邮箱", IMAPHost: "imap.exmail.qq.com", IMAPPort: 993, IMAPSecurity: "ssl",
+		SMTPHost: "smtp.exmail.qq.com", SMTPPort: 465, SMTPSecurity: "ssl",
+		AuthHint: "腾讯企业邮箱网页版 → 设置 → 客户端设置：开启 IMAP/SMTP，并按提示生成客户端专用密码（若管理员开启了安全登录）。",
+		Domains:  []string{}},
+	{ID: "telecom", Name: "电信邮箱", IMAPHost: "imap.chinatelecom.cn", IMAPPort: 993, IMAPSecurity: "ssl",
+		SMTPHost: "smtp.chinatelecom.cn", SMTPPort: 465, SMTPSecurity: "ssl",
+		AuthHint: "189 邮箱网页版 → 设置 → POP3/IMAP/SMTP：开启 IMAP 服务；如启用了客户端授权码，请使用授权码登录。",
+		Domains:  []string{"189.cn"}},
+	{ID: "aliyun", Name: "阿里邮箱", IMAPHost: "imap.qiye.aliyun.com", IMAPPort: 993, IMAPSecurity: "ssl",
+		SMTPHost: "smtp.qiye.aliyun.com", SMTPPort: 465, SMTPSecurity: "ssl",
+		AuthHint: "阿里企业邮箱网页版 → 设置 → 客户端设置：开启 IMAP/SMTP；若开启三方客户端安全密码，请在账号安全里生成专用密码。",
+		Domains:  []string{}},
+	{ID: "custom", Name: "自定义邮箱",
+		AuthHint: "向邮箱服务商确认 IMAP 服务器、端口与加密方式；多数服务商要求使用授权码/应用专用密码而非登录密码。",
+		Domains:  []string{}},
+}
+
+// ProviderByID returns the preset for an ID, or the custom preset.
+func ProviderByID(id string) Provider {
+	for _, p := range Providers {
+		if p.ID == id {
+			return p
+		}
+	}
+	return Providers[len(Providers)-1]
+}
+
+func emailDomain(email string) string {
+	if i := strings.LastIndex(email, "@"); i >= 0 {
+		return strings.ToLower(email[i+1:])
+	}
+	return ""
+}
+
+// GuessProvider infers the provider from the email domain.
 func GuessProvider(email string) string {
-	for i := len(email) - 1; i >= 0; i-- {
-		if email[i] == '@' {
-			switch email[i+1:] {
-			case "qq.com", "foxmail.com":
-				return "qq"
-			case "163.com", "126.com", "yeah.net":
-				return "163"
-			case "gmail.com", "googlemail.com":
-				return "gmail"
+	domain := emailDomain(email)
+	for _, p := range Providers {
+		for _, d := range p.Domains {
+			if domain == d {
+				return p.ID
 			}
 		}
 	}
 	return "custom"
+}
+
+// ProviderPreset returns IMAP host/port for known providers.
+// For netease domains other than 163.com the matching host is used.
+func ProviderPreset(provider, email string) (host string, port int) {
+	p := ProviderByID(provider)
+	if p.IMAPHost != "" {
+		host, port = p.IMAPHost, p.IMAPPort
+		if provider == "163" {
+			switch emailDomain(email) {
+			case "126.com":
+				host = "imap.126.com"
+			case "yeah.net":
+				host = "imap.yeah.net"
+			}
+		}
+		return host, port
+	}
+	if domain := emailDomain(email); domain != "" {
+		return "imap." + domain, 993
+	}
+	return "", 993
+}
+
+// SMTPPreset returns SMTP host/port for known providers.
+func SMTPPreset(provider, email string) (host string, port int) {
+	p := ProviderByID(provider)
+	if p.SMTPHost != "" {
+		host, port = p.SMTPHost, p.SMTPPort
+		if provider == "163" {
+			switch emailDomain(email) {
+			case "126.com":
+				host = "smtp.126.com"
+			case "yeah.net":
+				host = "smtp.yeah.net"
+			}
+		}
+		return host, port
+	}
+	if domain := emailDomain(email); domain != "" {
+		return "smtp." + domain, 465
+	}
+	return "", 465
 }

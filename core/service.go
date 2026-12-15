@@ -35,23 +35,58 @@ func (s *Service) TestLogin(email, host string, port int, authCode string) error
 }
 
 func (s *Service) AddAccount(email, provider, host string, port int, authCode string, hr HistoryRange) (*Account, error) {
-	email = strings.TrimSpace(strings.ToLower(email))
-	if !strings.Contains(email, "@") {
-		return nil, fmt.Errorf("invalid email address")
+	return s.AddAccountFull(AccountInput{
+		Email: email, Provider: provider, IMAPHost: host, IMAPPort: port,
+		AuthCode: authCode, HistoryRange: hr,
+	})
+}
+
+// AddAccountFull validates credentials before storing anything.
+func (s *Service) AddAccountFull(in AccountInput) (*Account, error) {
+	normalizeInput(&in)
+	if !strings.Contains(in.Email, "@") {
+		return nil, fmt.Errorf("邮箱地址无效")
 	}
-	if provider == "" {
-		provider = GuessProvider(email)
+	if in.Protocol != "imap" {
+		return nil, fmt.Errorf("暂只支持 IMAP 收信（POP3 即将支持）")
 	}
-	if host == "" {
-		host, port = ProviderPreset(provider, email)
-	}
-	if port == 0 {
-		port = 993
-	}
-	if err := s.TestLogin(email, host, port, authCode); err != nil {
+	if err := s.TestLogin(in.Email, in.IMAPHost, in.IMAPPort, in.AuthCode); err != nil {
 		return nil, err
 	}
-	acct, err := s.Store.CreateAccount(email, provider, host, port, authCode, hr)
+	acct, err := s.Store.CreateAccountFull(in)
+	if err != nil {
+		return nil, err
+	}
+	go s.SyncAccount(acct.ID)
+	return acct, nil
+}
+
+// UpdateAccountFull edits an account; when a new auth code is supplied
+// (or the server identity changes) credentials are re-verified first.
+func (s *Service) UpdateAccountFull(id int64, in AccountInput) (*Account, error) {
+	old, err := s.Store.GetAccount(id)
+	if err != nil {
+		return nil, err
+	}
+	normalizeInput(&in)
+	if !strings.Contains(in.Email, "@") {
+		return nil, fmt.Errorf("邮箱地址无效")
+	}
+	if in.Protocol != "imap" {
+		return nil, fmt.Errorf("暂只支持 IMAP 收信（POP3 即将支持）")
+	}
+	code := in.AuthCode
+	if code == "" {
+		if code, err = s.Store.AccountAuthCode(id); err != nil {
+			return nil, err
+		}
+	}
+	if in.AuthCode != "" || in.Email != old.Email || in.IMAPHost != old.IMAPHost || in.IMAPPort != old.IMAPPort {
+		if err := s.TestLogin(in.Email, in.IMAPHost, in.IMAPPort, code); err != nil {
+			return nil, err
+		}
+	}
+	acct, err := s.Store.UpdateAccount(id, in)
 	if err != nil {
 		return nil, err
 	}
@@ -225,22 +260,37 @@ func (s *Service) MarkSeen(messageID int64, seen bool) error {
 	return s.Store.SetMessageSeen(messageID, seen)
 }
 
-// RunSyncLoop syncs all accounts periodically until ctx is done.
-func (s *Service) RunSyncLoop(ctx context.Context, interval time.Duration) {
-	s.syncAll()
-	t := time.NewTicker(interval)
+// RunSyncLoop syncs accounts on their own polling intervals (per-account
+// SyncIntervalMin from settings; defaultInterval applies when an account
+// has none). Ticks once a minute and syncs whatever is due.
+func (s *Service) RunSyncLoop(ctx context.Context, defaultInterval time.Duration) {
+	s.SyncAll()
+	t := time.NewTicker(time.Minute)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
-			s.syncAll()
+		case now := <-t.C:
+			accounts, err := s.Store.ListAccounts()
+			if err != nil {
+				continue
+			}
+			for _, a := range accounts {
+				interval := time.Duration(a.SyncIntervalMin) * time.Minute
+				if interval <= 0 {
+					interval = defaultInterval
+				}
+				if a.LastSyncAt == nil || now.Sub(*a.LastSyncAt) >= interval {
+					s.SyncAccount(a.ID)
+				}
+			}
 		}
 	}
 }
 
-func (s *Service) syncAll() {
+// SyncAll syncs every account once, sequentially.
+func (s *Service) SyncAll() {
 	accounts, err := s.Store.ListAccounts()
 	if err != nil {
 		return
