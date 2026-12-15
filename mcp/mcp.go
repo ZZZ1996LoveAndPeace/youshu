@@ -2,8 +2,12 @@
 // streamable-HTTP server with permission-scoped bearer tokens:
 //
 //	mail:read     – list/search/read
-//	mail:organize – mark_read/mark_unread + sync
-//	mail:send     – (future) send/draft tools, high risk
+//	mail:organize – mark_read/mark_unread + sync + create/list drafts
+//	mail:send     – send_mail/send_draft direct sending, high risk
+//
+// AI sending defaults to draft-then-human-approval: create_draft only
+// needs mail:organize and lands in the UI draft box; direct sending
+// requires the explicit mail:send permission.
 //
 // Legacy read/organize/send scopes map onto these permissions.
 package mcp
@@ -171,6 +175,33 @@ var tools = []toolDef{
 	{"sync_account", "Trigger an immediate sync for one account (or all when omitted).", schema(map[string]any{
 		"account_id": prop("integer", "account id, omit for all"),
 	}), core.PermMailOrganize},
+	{"create_draft", "Create a draft for the user to review and approve in the UI (default AI sending path). Account signature and default BCC are applied. Does not send.", schema(map[string]any{
+		"account_id":  prop("integer", "sender account id (see list_accounts)"),
+		"to":          prop("string", "recipients, comma separated"),
+		"cc":          prop("string", "cc recipients, comma separated"),
+		"bcc":         prop("string", "bcc recipients, comma separated; omit to use account default"),
+		"subject":     prop("string", "subject"),
+		"body":        prop("string", "plain-text body"),
+		"in_reply_to": prop("string", "Message-ID being replied to, if any"),
+	}, "account_id", "to", "subject", "body"), core.PermMailOrganize},
+	{"list_drafts", "List drafts (AI and UI) awaiting review/sending.", schema(map[string]any{
+		"limit": prop("integer", "max drafts (default 100)"),
+	}), core.PermMailOrganize},
+	{"send_draft", "Send a stored draft immediately. Requires mail:send; prefer create_draft + human approval when possible.", schema(map[string]any{
+		"draft_id": prop("integer", "draft id from create_draft/list_drafts"),
+	}, "draft_id"), core.PermMailSend},
+	{"send_mail", "Send mail immediately without human approval. Requires mail:send (high risk). Account signature and default BCC are applied.", schema(map[string]any{
+		"account_id":  prop("integer", "sender account id (see list_accounts)"),
+		"to":          prop("string", "recipients, comma separated"),
+		"cc":          prop("string", "cc recipients, comma separated"),
+		"bcc":         prop("string", "bcc recipients, comma separated; omit to use account default"),
+		"subject":     prop("string", "subject"),
+		"body":        prop("string", "plain-text body"),
+		"in_reply_to": prop("string", "Message-ID being replied to, if any"),
+	}, "account_id", "to", "subject", "body"), core.PermMailSend},
+	{"list_sent", "List sent-mail audit records (source, recipients, time, Sent-folder sync status).", schema(map[string]any{
+		"limit": prop("integer", "max records (default 100)"),
+	}), core.PermMailRead},
 }
 
 func toolList(perms map[string]bool) []map[string]any {
@@ -287,5 +318,82 @@ func (h *Handler) callTool(w http.ResponseWriter, req rpcRequest, perms map[stri
 			}
 		}
 		toolResult(w, req.ID, map[string]any{"ok": true}, false)
+	case "create_draft", "send_mail":
+		out, err := outgoingFromArgs(args, intArg, strArg)
+		if err != nil {
+			fail(err)
+			return
+		}
+		if def.Name == "create_draft" {
+			d, err := h.svc.CreateDraft(out, core.DraftSourceAI)
+			if err != nil {
+				fail(err)
+				return
+			}
+			toolResult(w, req.ID, map[string]any{
+				"ok": true, "draft_id": d.ID, "status": "awaiting_user_approval_in_ui",
+				"to": d.To, "subject": d.Subject,
+			}, false)
+		} else {
+			sent, err := h.svc.SendMail(out, core.SentSourceAIDirect)
+			if err != nil {
+				fail(err)
+				return
+			}
+			toolResult(w, req.ID, map[string]any{
+				"ok": true, "sent_id": sent.ID, "message_id": sent.MessageID,
+				"append_status": sent.AppendStatus,
+			}, false)
+		}
+	case "list_drafts":
+		drafts, err := h.svc.Store.ListDrafts(int(intArg("limit")))
+		if err != nil {
+			fail(err)
+			return
+		}
+		if drafts == nil {
+			drafts = []*core.Draft{}
+		}
+		toolResult(w, req.ID, map[string]any{"drafts": drafts}, false)
+	case "send_draft":
+		sent, err := h.svc.SendDraft(intArg("draft_id"), false)
+		if err != nil {
+			fail(err)
+			return
+		}
+		toolResult(w, req.ID, map[string]any{
+			"ok": true, "sent_id": sent.ID, "message_id": sent.MessageID,
+			"append_status": sent.AppendStatus,
+		}, false)
+	case "list_sent":
+		sent, err := h.svc.Store.ListSent(int(intArg("limit")), false)
+		if err != nil {
+			fail(err)
+			return
+		}
+		if sent == nil {
+			sent = []*core.SentMail{}
+		}
+		toolResult(w, req.ID, map[string]any{"sent": sent}, false)
 	}
+}
+
+func outgoingFromArgs(args map[string]any, intArg func(string) int64, strArg func(string) string) (*core.Outgoing, error) {
+	to, err := core.ParseAddressList(strArg("to"))
+	if err != nil {
+		return nil, err
+	}
+	cc, err := core.ParseAddressList(strArg("cc"))
+	if err != nil {
+		return nil, err
+	}
+	bcc, err := core.ParseAddressList(strArg("bcc"))
+	if err != nil {
+		return nil, err
+	}
+	return &core.Outgoing{
+		AccountID: intArg("account_id"), To: to, Cc: cc, Bcc: bcc,
+		Subject: strArg("subject"), Body: strArg("body"),
+		InReplyTo: strArg("in_reply_to"), References: strArg("in_reply_to"),
+	}, nil
 }

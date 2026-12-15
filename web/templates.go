@@ -24,6 +24,8 @@ var tmpl = template.Must(template.New("youshu").Funcs(template.FuncMap{
 	"permLabel":     permLabel,
 	"hasPerm":       hasPerm,
 	"providerHint":  func(id string) string { return core.ProviderByID(id).AuthHint },
+	"sourceLabel":   sourceLabel,
+	"joinAddrs":     func(list []string) string { return strings.Join(list, ", ") },
 }).Parse(layout + pages))
 
 func render(w http.ResponseWriter, name string, data map[string]any) {
@@ -81,6 +83,22 @@ func permLabel(p string) string {
 		return "直接发信（高危）"
 	}
 	return p
+}
+
+func sourceLabel(s string) string {
+	switch s {
+	case core.SentSourceUI:
+		return "界面发送"
+	case core.SentSourceAIDirect:
+		return "AI 直接发送"
+	case core.SentSourceAIDraftOK:
+		return "AI 草稿 · 已审批发送"
+	case core.SentSourceAIDraftMCP:
+		return "AI 草稿 · MCP 发送"
+	case core.SentSourceUIDraftMCP:
+		return "草稿 · MCP 发送"
+	}
+	return s
 }
 
 func hasPerm(perms []string, want string) bool {
@@ -290,6 +308,12 @@ border-radius:10px;margin-bottom:8px;background:var(--panel2);font-size:14px}
 box-shadow:var(--shadow);padding:36px 40px;width:340px;max-width:100%}
 .authcard h2{margin:0 0 6px}.authcard input{width:100%;margin:12px 0}
 .authcard button{width:100%}
+/* ---- compose / drafts / sent ---- */
+.shell.two{grid-template-columns:232px minmax(0,1fr)}
+.composeform input[type=text],.composeform input[type=email]{width:100%}
+.composeform textarea{min-height:320px;line-height:1.65}
+.aibadge{background:#7c3aed;color:#fff;font-size:12px;font-weight:600;border-radius:6px;padding:2px 8px}
+.srcbadge{background:var(--chip);color:var(--muted);font-size:12px;border-radius:6px;padding:2px 8px}
 /* ---- responsive ---- */
 @media(max-width:1100px){.shell{grid-template-columns:200px 320px minmax(0,1fr)}
 .shell.settings{grid-template-columns:200px 190px minmax(0,1fr)}}
@@ -315,6 +339,10 @@ border-right:0;border-bottom:1px solid var(--border);padding:10px}
 {{define "nav"}}
 <nav class="nav">
 <div class="brand">邮枢<small>YouShu</small></div>
+<a href="/compose" style="margin:0 2px 12px"><button type="button" style="width:100%">✎ 写信</button></a>
+<a class="item {{if eq .Page "drafts"}}active{{end}}" href="/drafts">📝 草稿箱
+{{if .DraftCount}}<span class="count">{{.DraftCount}}</span>{{end}}</a>
+<a class="item {{if eq .Page "sent"}}active{{end}}" href="/sent">📤 已发送</a>
 <a class="item {{if and (eq .View "all") (eq .AccountID 0) (ne .Page "settings")}}active{{end}}" href="/">📥 聚合收件箱
 {{if .Counts.Unread}}<span class="count">{{.Counts.Unread}}</span>{{end}}</a>
 <a class="item {{if eq .View "unseen"}}active{{end}}" href="/?view=unseen">● 未读
@@ -408,6 +436,9 @@ const pages = `
 <input type="hidden" name="id" value="{{.M.ID}}">
 <input type="hidden" name="back" value="{{.SelfURL}}">
 <button class="plain" name="seen" value="{{if .M.Seen}}0{{else}}1{{end}}">{{if .M.Seen}}标为未读{{else}}标为已读{{end}}</button></form>
+<a href="/compose?reply={{.M.ID}}"><button class="plain" type="button">↩ 回复</button></a>
+<a href="/compose?replyall={{.M.ID}}"><button class="plain" type="button">↩↩ 回复全部</button></a>
+<a href="/compose?forward={{.M.ID}}"><button class="plain" type="button">➡ 转发</button></a>
 </div>
 <h2>{{if .M.Subject}}{{.M.Subject}}{{else}}(无主题){{end}}</h2>
 <div class="sendercard">
@@ -483,7 +514,7 @@ const pages = `
 {{if .LastError}}<p class="err" style="margin:6px 0 0">⚠ {{.LastError}}</p>{{end}}
 <form method="post" action="/settings/accounts/signature" style="margin-top:14px">
 <input type="hidden" name="id" value="{{.ID}}">
-<label class="f">专属发件签名与默认密送（BCC）<span class="muted">（发信功能上线后生效）</span></label>
+<label class="f">专属发件签名与默认密送（BCC）</label>
 <textarea name="signature" rows="3" placeholder="发件签名，例如：此致敬礼，张三">{{.Signature}}</textarea>
 <div style="display:flex;gap:10px;margin-top:10px;flex-wrap:wrap">
 <input type="text" name="default_bcc" value="{{.DefaultBCC}}" style="flex:1;min-width:220px"
@@ -562,7 +593,7 @@ const pages = `
 <option value="starttls" disabled>STARTTLS（即将支持）</option>
 <option value="none" disabled>无加密（不建议）</option>
 </select></div></div>
-<div><label class="f">SMTP 主机（发信用，预留）</label>
+<div><label class="f">SMTP 主机（发信）</label>
 <input type="text" name="smtp_host" id="f-smtp-host" value="{{.Form.SMTPHost}}" style="width:100%"></div>
 <div style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px">
 <div><label class="f">端口</label>
@@ -728,4 +759,128 @@ document.getElementById('copyjson').addEventListener('click',function(){
 </table>
 </div>
 </div></main></div>{{template "foot"}}{{end}}
+
+{{define "compose"}}{{template "head" .}}
+<div class="shell two">
+{{template "nav" .}}
+<main class="content"><div class="inner">
+<h2>{{if .Form.DraftID}}编辑草稿{{else}}写信{{end}}
+{{if eq .Form.Source "ai"}}<span class="aibadge">AI 草稿 · 待你审批</span>{{end}}</h2>
+{{if eq .Form.Source "ai"}}<p class="hint">这是 AI 通过 MCP 创建的草稿。检查收件人、主题与正文无误后点「发送」即完成审批；也可以先修改再发。</p>{{end}}
+{{template "flash" .}}
+<div class="card">
+<form class="composeform" method="post" enctype="multipart/form-data" id="composeform">
+<input type="hidden" name="draft_id" id="f-draft-id" value="{{.Form.DraftID}}">
+<input type="hidden" name="in_reply_to" value="{{.Form.InReplyTo}}">
+<input type="hidden" name="references" value="{{.Form.References}}">
+<label class="f">发件账号</label>
+<select name="account_id" id="f-account" style="width:100%">
+{{range .Accounts}}<option value="{{.ID}}" {{if eq .ID $.Form.AccountID}}selected{{end}}>{{.Email}}{{if .DisplayName}}（{{.DisplayName}}）{{end}}</option>{{end}}
+</select>
+<label class="f">收件人</label>
+<input type="text" name="to" value="{{.Form.To}}" placeholder="多个地址用逗号分隔" autocomplete="off">
+<div class="grid2">
+<div><label class="f">抄送</label>
+<input type="text" name="cc" value="{{.Form.Cc}}" placeholder="可选" autocomplete="off"></div>
+<div><label class="f">密送</label>
+<input type="text" name="bcc" value="{{.Form.Bcc}}" placeholder="可选（已带账号默认密送）" autocomplete="off"></div>
+</div>
+<label class="f">主题</label>
+<input type="text" name="subject" value="{{.Form.Subject}}" placeholder="主题">
+<label class="f">正文</label>
+<textarea name="body" rows="16">{{.Form.Body}}</textarea>
+<label class="f">附件 <span class="muted">（单文件 ≤ {{.MaxAttachMB}}MB，总计 ≤ {{.MaxTotalMB}}MB）</span></label>
+{{if .Form.Attachments}}<p class="muted">草稿已有附件：{{range .Form.Attachments}}📎 {{.Filename}} {{end}}<br>重新选择文件将替换已有附件；不选则保留。</p>{{end}}
+<input type="file" name="attachments" multiple>
+<p style="display:flex;gap:10px;margin-top:20px;flex-wrap:wrap;align-items:center">
+<button formaction="/compose/send" onclick="return confirm('确认发送这封邮件？')">发送</button>
+<button class="plain" formaction="/compose/save">存草稿</button>
+<a href="/drafts"><button type="button" class="plain">草稿箱</button></a>
+<span class="muted" id="autosave-state"></span>
+</p>
+</form>
+</div>
+</div></main></div>
+<script>
+(function(){
+var form=document.getElementById('composeform'),state=document.getElementById('autosave-state'),dirty=false;
+form.addEventListener('input',function(){dirty=true});
+setInterval(function(){
+  if(!dirty)return;
+  var fd=new FormData(form);
+  fd.delete('attachments');
+  fd.set('autosave','1');
+  fetch('/compose/save',{method:'POST',body:fd}).then(function(r){return r.json()})
+  .then(function(d){
+    if(d.ok){document.getElementById('f-draft-id').value=d.draft_id;dirty=false;
+      state.textContent='已自动保存草稿 '+new Date().toLocaleTimeString();}
+    else{state.textContent='自动保存失败：'+d.error;}
+  }).catch(function(){state.textContent='自动保存失败（网络）';});
+},15000);
+})();
+</script>
+{{template "foot"}}{{end}}
+
+{{define "drafts"}}{{template "head" .}}
+<div class="shell two">
+{{template "nav" .}}
+<main class="content"><div class="inner">
+<h2>草稿箱</h2>
+{{template "flash" .}}
+{{range .Drafts}}
+<div class="card acctcard">
+<div class="head">
+<b>{{if .Subject}}{{.Subject}}{{else}}(无主题){{end}}</b>
+{{if eq .Source "ai"}}<span class="aibadge">AI 草稿</span>{{else}}<span class="srcbadge">我的草稿</span>{{end}}
+<span class="actions">
+<a href="/compose?draft={{.ID}}"><button class="plain" type="button">{{if eq .Source "ai"}}查看 / 审批{{else}}继续编辑{{end}}</button></a>
+<form class="inline" method="post" action="/drafts/delete"
+ onsubmit="return confirm('删除这封草稿？')">
+<input type="hidden" name="id" value="{{.ID}}"><button class="danger">删除</button></form>
+</span></div>
+<p class="muted" style="margin:8px 0 0">收件人：{{if .To}}{{joinAddrs .To}}{{else}}(未填){{end}}
+· 发件账号 {{.AccountMail}} · 更新 {{date .UpdatedAt}}
+{{range .Attachments}}· 📎 {{.Filename}}{{end}}</p>
+{{if .Body}}<p class="muted" style="margin:6px 0 0">{{.Body}}</p>{{end}}
+</div>
+{{else}}<div class="card"><p class="muted">暂无草稿。点左上角「写信」开始，或让 AI 通过 MCP 建草稿给你审批。</p></div>{{end}}
+</div></main></div>{{template "foot"}}{{end}}
+
+{{define "sent"}}{{template "head" .}}
+<div class="shell{{if .M}} reading{{end}}">
+{{template "nav" .}}
+<section class="listpane">
+<div class="listhead"><h2>已发送</h2>
+<p class="muted" style="margin:0">发信留痕：来源、时间、收件人与服务器 Sent 同步状态。</p></div>
+<div class="msglist">
+{{range .Sent}}
+<a class="msg{{if and $.M (eq .ID $.M.ID)}} sel{{end}}" href="/sent?id={{.ID}}">
+<span class="avatar" style="background:{{avatar .AccountMail}}">{{initial .AccountMail}}</span>
+<span class="main">
+<span class="row1"><span class="from">{{joinAddrs .To}}</span>
+<span class="time">{{reltime .SentAt}}</span></span>
+<span class="subj">{{if .Subject}}{{.Subject}}{{else}}(无主题){{end}}</span>
+<span class="snip"><span class="srcbadge">{{sourceLabel .Source}}</span>
+{{range .Attachments}} 📎 {{.Filename}}{{end}}</span>
+</span></a>
+{{else}}<div class="empty">还没有发送记录。</div>{{end}}
+</div>
+</section>
+<section class="readpane">
+{{if .M}}
+<div class="readcard">
+<div class="toolbar"><a href="/sent"><button class="plain" type="button">← 返回列表</button></a></div>
+<h2>{{if .M.Subject}}{{.M.Subject}}{{else}}(无主题){{end}}</h2>
+<div class="sendercard">
+<span class="avatar" style="background:{{avatar .M.AccountMail}}">{{initial .M.AccountMail}}</span>
+<div><div><b>{{.M.AccountMail}}</b> <span class="srcbadge">{{sourceLabel .M.Source}}</span></div>
+<div class="muted">收件人 {{joinAddrs .M.To}}{{if .M.Cc}} · 抄送 {{joinAddrs .M.Cc}}{{end}}{{if .M.Bcc}} · 密送 {{joinAddrs .M.Bcc}}{{end}}</div>
+<div class="muted">{{fulldate .M.SentAt}} · 服务器 Sent 同步：{{.M.AppendStatus}}
+{{range .M.Attachments}}· 📎 {{.Filename}}{{end}}</div></div>
+</div>
+<div class="bodytext">{{.M.Body}}</div>
+</div>
+{{else}}<div class="placeholder">← 选择一封已发送邮件查看</div>{{end}}
+</section>
+</div>{{template "foot"}}{{end}}
 `

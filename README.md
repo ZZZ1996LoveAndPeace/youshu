@@ -1,6 +1,6 @@
 # 邮枢 YouShu
 
-人机共用的聚合邮箱：人日常看/回信，AI 通过 MCP 筛选、标记、（后续）代发。
+人机共用的聚合邮箱：人日常看/回信，AI 通过 MCP 筛选、标记、代发（草稿审批）。
 自托管，数据在自己手里。暂定名，上架前再定。
 
 ## 为什么做
@@ -23,6 +23,19 @@ packaging/  各平台打包（fnos/ 飞牛 fpk，后续群晖/威联通/Docker/�
 当前 monorepo 单 Go module `github.com/youshu/youshu`。
 
 ## 更新日志
+
+### 0.4.0
+- 发信体系：SMTP 发信（465 SSL / 587 STARTTLS、AUTH LOGIN/PLAIN）、
+  中文主题/正文编码、附件发送（单文件 ≤10MB、总计 ≤20MB）
+- 写信界面：收件人/抄送/密送（带账号默认密送）、发件账号选择、
+  自动带签名、附件上传、15 秒自动存草稿；回复/回复全部/转发
+  （引用原文、Re:/Fwd:、In-Reply-To/References）
+- 草稿箱：界面与 MCP 草稿同源；AI 草稿带标记，界面点发送即审批
+- 已发送：本地记录 + 尽力 APPEND 到服务器 Sent 文件夹（失败不阻断），
+  发信留痕（界面/AI 直接/AI 草稿审批、时间、收件人、同步状态）
+- MCP 新工具：create_draft/list_drafts（mail:organize）、
+  send_draft/send_mail（仅 mail:send）、list_sent（mail:read）
+- 升级兼容：旧库自动迁移（schema v4），账号/邮件/Token 全部保留
 
 ### 0.3.0
 - 三栏独立滚动：整页固定 100vh，左导航/邮件列表/正文各自滚动，
@@ -107,7 +120,7 @@ MCP 客户端配置示例：
 
 ## 路线图
 
-- 发信/回复/草稿 + AI 代发审批、附件下载、星标/移动/删除/归档
+- 附件下载、星标/移动/删除/归档
 - IMAP IDLE 实时监听、新邮件提醒事件接口接各平台通知
 - POP3、规则过滤、验证码提取
 - 群晖/威联通/Docker/桌面/手机形态打包

@@ -126,7 +126,7 @@ func (c *IMAPClient) Login(email, authCode string) error {
 		return fmt.Errorf("login failed (check auth code / app password): %w", err)
 	}
 	// RFC 2971 ID — required by NetEase, harmless elsewhere; ignore errors.
-	c.cmd(`ID ("name" "YouShu" "version" "0.3.0" "vendor" "YouShu")`)
+	c.cmd(`ID ("name" "YouShu" "version" %s "vendor" "YouShu")`, quote(Version))
 	return nil
 }
 
@@ -264,6 +264,84 @@ func (c *IMAPClient) UIDStoreSeen(uid uint32, seen bool) error {
 	}
 	_, err := c.cmd(`UID STORE %d %s (\Seen)`, uid, op)
 	return err
+}
+
+// ListFolders returns mailbox names with their flags (for finding the
+// \Sent special-use folder).
+func (c *IMAPClient) ListFolders() (map[string]string, error) {
+	lines, err := c.cmd(`LIST "" "*"`)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, l := range lines {
+		// * LIST (\HasNoChildren \Sent) "/" "Sent Messages"
+		i := strings.Index(l, "(")
+		j := strings.Index(l, ")")
+		if i < 0 || j < 0 {
+			continue
+		}
+		flags := l[i+1 : j]
+		rest := strings.TrimSpace(l[j+1:])
+		// rest: "<delim>" "<name>"  (delim may be NIL)
+		fields := strings.Fields(rest)
+		if len(fields) == 0 {
+			continue
+		}
+		name := strings.Trim(fields[len(fields)-1], `"`)
+		// Quoted name containing spaces: take last quoted string.
+		if k := strings.LastIndex(rest, `"`); k > 0 {
+			if k2 := strings.LastIndex(rest[:k], `"`); k2 >= 0 {
+				name = rest[k2+1 : k]
+			}
+		}
+		if name != "" {
+			out[name] = flags
+		}
+	}
+	return out, nil
+}
+
+// Append uploads a raw message to a folder (used for the Sent copy).
+func (c *IMAPClient) Append(folder string, raw []byte) error {
+	c.tag++
+	tag := fmt.Sprintf("A%04d", c.tag)
+	c.conn.SetDeadline(time.Now().Add(60 * time.Second))
+	if _, err := fmt.Fprintf(c.conn, "%s APPEND %s (\\Seen) {%d}\r\n", tag, quote(folder), len(raw)); err != nil {
+		return err
+	}
+	// Wait for continuation.
+	for {
+		l, err := c.readLine()
+		if err != nil {
+			return err
+		}
+		if strings.HasPrefix(l, "+") {
+			break
+		}
+		if strings.HasPrefix(l, tag+" ") {
+			return fmt.Errorf("imap %s", strings.TrimSpace(strings.TrimPrefix(l, tag+" ")))
+		}
+	}
+	if _, err := c.conn.Write(raw); err != nil {
+		return err
+	}
+	if _, err := io.WriteString(c.conn, "\r\n"); err != nil {
+		return err
+	}
+	for {
+		l, err := c.readLine()
+		if err != nil {
+			return err
+		}
+		if strings.HasPrefix(l, tag+" ") {
+			status := strings.Fields(l)
+			if len(status) >= 2 && status[1] == "OK" {
+				return nil
+			}
+			return fmt.Errorf("imap %s", strings.TrimSpace(strings.TrimPrefix(l, tag+" ")))
+		}
+	}
 }
 
 func uidSet(uids []uint32) string {

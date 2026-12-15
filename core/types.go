@@ -9,7 +9,7 @@ import (
 )
 
 // Version is the current YouShu release version.
-const Version = "0.3.0"
+const Version = "0.4.0"
 
 // HistoryRange selects how much history to sync when an account is added.
 type HistoryRange string

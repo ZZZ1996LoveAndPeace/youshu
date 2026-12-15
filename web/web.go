@@ -70,6 +70,13 @@ func (h *Handler) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/", h.guard(h.inbox))
 	mux.HandleFunc("/message", h.guard(h.inbox))
 	mux.HandleFunc("/mark", h.guard(h.mark))
+	// Compose / drafts / sent.
+	mux.HandleFunc("/compose", h.guard(h.composePage))
+	mux.HandleFunc("/compose/save", h.guard(h.composeSave))
+	mux.HandleFunc("/compose/send", h.guard(h.composeSend))
+	mux.HandleFunc("/drafts", h.guard(h.draftsPage))
+	mux.HandleFunc("/drafts/delete", h.guard(h.draftDelete))
+	mux.HandleFunc("/sent", h.guard(h.sentPage))
 	// Settings center.
 	mux.HandleFunc("/settings", h.guard(h.settingsAppearance))
 	mux.HandleFunc("/settings/appearance", h.guard(h.saveAppearance))
@@ -171,10 +178,12 @@ func (h *Handler) navData() map[string]any {
 	accounts, _ := h.svc.Store.ListAccounts()
 	acctUnread, _ := h.svc.Store.AccountUnreadCounts()
 	total, unread, flagged, attach, _ := h.svc.Store.MessageCounts(0)
+	draftCount, _ := h.svc.Store.DraftCount()
 	return map[string]any{
 		"Accounts": accounts, "AcctUnread": acctUnread,
-		"Counts": counts{total, unread, flagged, attach},
-		"View":   "all", "AccountID": int64(0), "Page": "",
+		"Counts":     counts{total, unread, flagged, attach},
+		"DraftCount": draftCount,
+		"View":       "all", "AccountID": int64(0), "Page": "",
 	}
 }
 

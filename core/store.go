@@ -89,7 +89,64 @@ func (s *Store) migrate() error {
 	if err := s.migrateV2(); err != nil {
 		return err
 	}
-	return s.migrateV3()
+	if err := s.migrateV3(); err != nil {
+		return err
+	}
+	return s.migrateV4()
+}
+
+// migrateV4 (v0.4.0): sending — local drafts (shared by UI and MCP for
+// the AI-draft approval flow) and sent records doubling as the send
+// audit trail. Purely additive; existing data untouched.
+func (s *Store) migrateV4() error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS drafts(
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+			source TEXT NOT NULL DEFAULT 'ui',
+			to_addr TEXT NOT NULL DEFAULT '',
+			cc_addr TEXT NOT NULL DEFAULT '',
+			bcc_addr TEXT NOT NULL DEFAULT '',
+			subject TEXT NOT NULL DEFAULT '',
+			body TEXT NOT NULL DEFAULT '',
+			in_reply_to TEXT NOT NULL DEFAULT '',
+			references_hdr TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS draft_attachments(
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			draft_id INTEGER NOT NULL REFERENCES drafts(id) ON DELETE CASCADE,
+			filename TEXT NOT NULL,
+			content_type TEXT NOT NULL DEFAULT '',
+			data BLOB NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS sent_mails(
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+			source TEXT NOT NULL DEFAULT 'ui',
+			to_addr TEXT NOT NULL DEFAULT '',
+			cc_addr TEXT NOT NULL DEFAULT '',
+			bcc_addr TEXT NOT NULL DEFAULT '',
+			subject TEXT NOT NULL DEFAULT '',
+			body TEXT NOT NULL DEFAULT '',
+			message_id TEXT NOT NULL DEFAULT '',
+			append_status TEXT NOT NULL DEFAULT '',
+			sent_at INTEGER NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS sent_attachments(
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			sent_id INTEGER NOT NULL REFERENCES sent_mails(id) ON DELETE CASCADE,
+			filename TEXT NOT NULL,
+			content_type TEXT NOT NULL DEFAULT '',
+			size INTEGER NOT NULL DEFAULT 0)`,
+	}
+	for _, q := range stmts {
+		if _, err := s.db.Exec(q); err != nil {
+			return fmt.Errorf("migrate v4: %w", err)
+		}
+	}
+	if v, ok := s.GetSetting("schema_version"); ok && v >= "4" {
+		return nil
+	}
+	return s.SetSetting("schema_version", "4")
 }
 
 // migrateV2 (v0.2.0): sender name/address columns, snippet regeneration,

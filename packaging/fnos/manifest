@@ -1,5 +1,5 @@
 appname               = youshu
-version               = 0.3.0
+version               = 0.4.0
 display_name          = 邮枢
 desc                  = 人机共用的聚合邮箱：多账号 IMAP 同步、全文搜索，并提供 MCP 接口供 AI 助手筛选、标记与代发邮件。
 platform              = x86
@@ -12,4 +12,4 @@ desktop_applaunchname = youshu.Application
 ctl_stop              = true
 service_port          = 18787
 checkport             = true
-changelog             = 0.3.0：三栏独立滚动（整页不滚动，设置入口不再被长列表顶走）；设置中心（外观与阅读/邮箱与签名/AI-MCP 接入/系统与诊断）；账号编辑（服务商预设、显示名称、轮询间隔、高级服务器参数、连接分步诊断、独立签名与默认密送）；MCP Token 权限细化（查读/整理/发信）与最近使用记录，旧 Token 继续可用；升级数据保留。
+changelog             = 0.4.0：发信体系——SMTP 发信（SSL/STARTTLS、附件）、写信/回复/转发、草稿箱（自动保存）、已发送记录与服务器 Sent 同步、AI 代发草稿审批流（MCP create_draft/list_drafts/send_draft/send_mail/list_sent）、发信留痕；升级数据保留。
