@@ -16,13 +16,27 @@ core/       Go 库：账号、IMAP 同步引擎、SQLite 存储、搜索。不�
 mcp/        MCP 服务层（streamable HTTP，Bearer token 权限：mail:read/organize/send/purge、contacts:read）
 web/        Web 界面（服务端渲染 + 少量 JS）
 server/     常驻服务入口：core+mcp+web 单二进制
-packaging/  各平台打包（fnos/ 飞牛 fpk，后续群晖/威联通/Docker/桌面/手机）
+packaging/  各平台打包（fnos/ 飞牛 fpk、docker/、desktop/、build-all.sh）
 ```
 
 后续拆 GitHub 多仓库时，core / mcp / web / 各 packaging 可独立成仓；
 当前 monorepo 单 Go module `github.com/youshu/youshu`。
 
 ## 更新日志
+
+### 0.9.0
+- 跨形态打包：新增 Docker 形态（`packaging/docker/`，多阶段构建、
+  非 root、`/data` 卷、健康检查、compose 示例，含群晖/威联通/
+  通用 NAS 部署与反代 HTTPS 说明）；桌面最小壳
+  （`packaging/desktop/`，本地运行 + 自动打开浏览器，
+  macOS/Linux/Windows 启动脚本，不引入 Electron）
+- 多架构：`packaging/build-all.sh` 交叉编译 linux amd64/arm64、
+  windows amd64、darwin amd64/arm64 单二进制 + SHA256SUMS；
+  飞牛 fpk 增加 arm64 包（`ARCH=arm|all ./packaging/fnos/build.sh`，
+  产物 `youshu-arm64.fpk`，x86 包保持 `youshu.fpk`）
+- 发布流程：`docs/RELEASING.md`（版本约定/产物/发布步骤/形态矩阵）、
+  GitHub Actions CI（vet/test、多架构构建、fpk 双包、Docker 冒烟）
+- 无功能与 schema 变更，升级数据保留
 
 ### 0.8.0
 - 备份与恢复：设置中心新增「备份与恢复」页。手动导出完整备份 zip
@@ -204,16 +218,23 @@ MCP 客户端配置示例：
 }
 ```
 
-## 飞牛 fnOS 安装
+## 安装（形态矩阵）
 
-见 [packaging/fnos/README.md](packaging/fnos/README.md)：`packaging/fnos/build.sh`
-构建二进制并打包 `.fpk`，在应用中心手动安装。
+| 形态 | 产物 | 适用 | 文档 |
+|---|---|---|---|
+| 飞牛 fnOS | `youshu.fpk`（x86）/ `youshu-arm64.fpk` | 飞牛 NAS | [packaging/fnos/README.md](packaging/fnos/README.md) |
+| Docker | 镜像 + compose | 群晖/威联通/其他 NAS、Linux 服务器 | [packaging/docker/README.md](packaging/docker/README.md) |
+| 桌面 | 单二进制 + 启动脚本 | macOS/Windows/Linux 本机 | [packaging/desktop/README.md](packaging/desktop/README.md) |
+| 裸二进制 | `dist/youshu-server-*` | 自行托管（systemd 等） | [docs/RELEASING.md](docs/RELEASING.md) |
+
+飞牛：`packaging/fnos/build.sh` 构建并打包 `.fpk`，应用中心手动安装。
+发布流程与产物说明见 [docs/RELEASING.md](docs/RELEASING.md)。
 
 ## 路线图
 
 - 验证码一键提取、规则条件扩展（正则/发件域名等）
 - 各平台壳层接新邮件事件做原生通知（桌面/手机）
-- 群晖/威联通/Docker/桌面/手机形态打包
+- 手机形态打包、飞牛应用中心上架签名
 
 ## 安全说明
 

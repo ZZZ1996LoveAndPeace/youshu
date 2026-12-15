@@ -58,16 +58,21 @@ packaging/fnos/
 
 ```bash
 cd packaging/fnos
-./build.sh
+./build.sh              # x86 包 -> youshu.fpk
+ARCH=arm ./build.sh     # arm64 包 -> youshu-arm64.fpk
+ARCH=all ./build.sh     # 两个包都打
 # 工具不在 PATH 时：
 GO=/path/to/go FNPACK=/path/to/fnpack ./build.sh
 ```
 
 `build.sh` 做两步：
 
-1. 在项目根目录交叉编译服务端：
+1. 在项目根目录交叉编译服务端（x86 用 `GOARCH=amd64`，
+   arm 用 `GOARCH=arm64`）：
    `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o packaging/fnos/app/server/youshu-server ./server`
-2. 在本目录执行 `fnpack build --nosign`，产物为本目录下的 `*.fpk`。
+2. 临时改写 `manifest` 的 `platform`（x86/arm）后执行
+   `fnpack build --nosign`，打包后恢复 manifest 原样；
+   arm 包产物重命名为 `youshu-arm64.fpk`。
 
 `app/server/youshu-server` 与 `*.fpk` 均为构建产物，已在 `.gitignore` 中忽略。
 
@@ -87,5 +92,5 @@ GO=/path/to/go FNPACK=/path/to/fnpack ./build.sh
   `fnpack build --key <developer.key> --cert <developer.crt>`）签名打包，
   再按平台流程提交审核。
 - 上架前请复核：`manifest` 的 `version`/`desc`/`maintainer`、图标规范、
-  `platform` 覆盖（当前仅 x86，如需 ARM 需另出包）、端口占用说明与隐私说明
-  （邮箱授权码等敏感数据仅存本地、加密存储）。
+  `platform` 覆盖（x86/arm 双包已可构建，上架时分别提交）、
+  端口占用说明与隐私说明（邮箱授权码等敏感数据仅存本地、加密存储）。

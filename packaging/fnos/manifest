@@ -1,5 +1,5 @@
 appname               = youshu
-version               = 0.8.0
+version               = 0.9.0
 display_name          = 邮枢
 desc                  = 人机共用的聚合邮箱：多账号 IMAP（IDLE 实时）/POP3 同步、全文搜索、新邮件 Webhook 提醒，并提供 MCP 接口供 AI 助手筛选、标记与代发邮件。
 platform              = x86
@@ -12,4 +12,4 @@ desktop_applaunchname = youshu.Application
 ctl_stop              = true
 service_port          = 18787
 checkport             = true
-changelog             = 0.8.0：备份与搜索——设置中心新增「备份与恢复」（手动导出完整备份 zip：数据库一致性快照+manifest、可选附件缓存；定时自动备份每日/每周保留最近 N 份；从备份恢复校验后暂存、恢复前自动备份当前数据、重启生效）；单账号按文件夹导出 .eml 原文 zip（附件原件按需拉取、进度与失败清单）；高级搜索语法（from:/to:/subject:/has:attachment/is:unread|starred/before:/after:/account:/folder: 与关键词组合、保存的搜索左导航快捷入口、结果高亮，MCP search_messages 同语法）。升级数据保留（schema v8 纯增量迁移）。
+changelog             = 0.9.0：跨形态打包——新增 Docker 形态（群晖/威联通/通用 NAS）与桌面最小壳（macOS/Windows/Linux 本地运行），多架构单二进制构建，飞牛 fpk 增加 arm64 包，发布流程与 CI。无功能与数据结构变更，升级数据保留。

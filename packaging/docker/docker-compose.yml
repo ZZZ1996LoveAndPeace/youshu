@@ -1,0 +1,32 @@
+# 邮枢 YouShu — docker compose 示例
+# 用法：在项目根目录执行
+#   docker compose -f packaging/docker/docker-compose.yml up -d --build
+# 然后浏览器打开 http://<主机地址>:18787/ ，首次访问设置界面登录口令。
+services:
+  youshu:
+    build:
+      context: ../..
+      dockerfile: packaging/docker/Dockerfile
+    image: youshu:0.9.0
+    container_name: youshu
+    restart: unless-stopped
+    ports:
+      # 仅局域网/反代使用；不要把 18787 直接暴露到公网。
+      # 只在本机或反代后访问时可改成 "127.0.0.1:18787:18787"
+      - "18787:18787"
+    volumes:
+      # 数据持久化：SQLite、附件缓存、备份、master.key 都在这里。
+      # 也可以换成宿主目录绑定挂载，如 /volume1/docker/youshu:/data
+      # 注意容器以 uid 10001 运行，绑定目录需该 uid 可写。
+      - youshu-data:/data
+    environment:
+      # 界面登录口令：不设则首次访问走设置页（设置前请勿暴露端口）
+      # YOUSHU_ADMIN_PASSWORD: "change-me"
+      # 授权码加密：不设则用数据目录内 master.key（0600）；
+      # 设了主密码后，迁移数据时必须带上同一主密码
+      # YOUSHU_MASTER_PASSWORD: "change-me-too"
+      TZ: Asia/Shanghai
+      # YOUSHU_SYNC_INTERVAL_MIN: "5"
+
+volumes:
+  youshu-data:
