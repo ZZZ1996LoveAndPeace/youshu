@@ -1,5 +1,5 @@
 appname               = youshu
-version               = 0.9.1
+version               = 0.9.2
 display_name          = 邮枢
 desc                  = 人机共用的聚合邮箱：多账号 IMAP（IDLE 实时）/POP3 同步、全文搜索、新邮件 Webhook 提醒，并提供 MCP 接口供 AI 助手筛选、标记与代发邮件。
 platform              = x86
@@ -12,4 +12,4 @@ desktop_applaunchname = youshu.Application
 ctl_stop              = true
 service_port          = 18787
 checkport             = true
-changelog             = 0.9.1：收信历史范围添加后可调整——编辑账号页可改全部/90天/30天/仅新邮件，扩大范围下次同步补拉更早历史（已同步不重复、补拉不触发提醒），缩小范围不删除本地邮件。升级数据保留。
+changelog             = 0.9.2：左栏布局锁死——顶部主导航与底部设置中心固定、中间邮箱列表单独滚动；每个账号文件夹可折叠/展开（默认只展开当前账号，状态本地记忆）。升级数据保留。

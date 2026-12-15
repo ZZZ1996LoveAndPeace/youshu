@@ -340,7 +340,12 @@ height:100vh;height:100dvh}
 .shell>*{min-height:0;min-width:0}
 .shell.settings{grid-template-columns:232px 208px minmax(0,1fr)}
 .nav{background:var(--panel2);border-right:1px solid var(--border);
-padding:16px 12px;display:flex;flex-direction:column;gap:2px;overflow-y:auto}
+display:flex;flex-direction:column;overflow:hidden;min-height:0}
+.navtop{flex:none;padding:16px 12px 8px;display:flex;flex-direction:column;gap:2px}
+.navscroll{flex:1;min-height:0;overflow-y:auto;padding:0 12px 12px;
+display:flex;flex-direction:column;gap:2px}
+.navbottom{flex:none;padding:10px 12px 16px;border-top:1px solid var(--border);
+display:flex;flex-direction:column;gap:2px}
 .brand{font-size:20px;font-weight:700;padding:2px 10px 14px}
 .brand small{font-size:12px;color:var(--muted);font-weight:400;margin-left:6px}
 .nav a.item{display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:8px}
@@ -350,7 +355,14 @@ padding:16px 12px;display:flex;flex-direction:column;gap:2px;overflow-y:auto}
 border-radius:999px;padding:0 7px;line-height:18px;flex:none}
 .nav .count.dim{background:var(--chip);color:var(--muted)}
 .nav h4{margin:16px 10px 6px;font-size:12px;color:var(--muted);font-weight:600}
-.nav .acct{display:flex;align-items:center;gap:8px;padding:7px 10px;border-radius:8px;
+.nav .acctrow{display:flex;align-items:center}
+.nav .accttoggle{background:transparent;color:var(--muted);border:0;cursor:pointer;
+padding:6px 2px 6px 4px;font-size:11px;line-height:1;flex:none;
+transition:transform .15s}
+.nav .accttoggle:hover{color:var(--fg)}
+.nav .acctgroup.expanded .accttoggle{transform:rotate(90deg)}
+.nav .acctgroup:not(.expanded) .folders{display:none}
+.nav .acct{flex:1;min-width:0;display:flex;align-items:center;gap:8px;padding:7px 8px;border-radius:8px;
 font-size:14px;word-break:break-all}
 .nav .acct:hover{background:var(--hover)}
 .nav .acct.active{background:var(--sel);font-weight:600}
@@ -485,7 +497,8 @@ box-shadow:var(--shadow);padding:36px 40px;width:340px;max-width:100%}
 .shell{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
 .nav{flex-direction:row;flex-wrap:wrap;align-items:center;border-right:0;
 border-bottom:1px solid var(--border);padding:10px;overflow:visible}
-.nav h4,.nav .spacer{display:none}.brand{padding:2px 8px}
+.navtop,.navscroll,.navbottom{display:contents}
+.nav h4,.nav .folders,.nav .accttoggle{display:none}.brand{padding:2px 8px}
 .listpane{border-right:0}
 .shell:not(.reading) .readpane{display:none}
 .shell.reading .listpane{display:none}
@@ -502,6 +515,7 @@ border-right:0;border-bottom:1px solid var(--border);padding:10px}
 {{end}}
 {{define "nav"}}
 <nav class="nav">
+<div class="navtop">
 <div class="brand">邮枢<small>YouShu</small></div>
 <a href="/compose" style="margin:0 2px 12px"><button type="button" style="width:100%">✎ 写信</button></a>
 <a class="item {{if eq .Page "drafts"}}active{{end}}" href="/drafts">📝 草稿箱
@@ -515,6 +529,8 @@ border-right:0;border-bottom:1px solid var(--border);padding:10px}
 {{if .Counts.Flagged}}<span class="count dim">{{.Counts.Flagged}}</span>{{end}}</a>
 <a class="item {{if eq .View "attach"}}active{{end}}" href="/?view=attach">📎 有附件
 {{if .Counts.Attach}}<span class="count dim">{{.Counts.Attach}}</span>{{end}}</a>
+</div>
+<div class="navscroll">
 {{if .SavedSearches}}<h4>保存的搜索</h4>
 {{range .SavedSearches}}<div class="savedrow">
 <a class="item {{if eq $.Query .Query}}active{{end}}" href="/?q={{.Query | urlquery}}" title="{{.Query}}">🔍 {{.Name}}</a>
@@ -523,10 +539,14 @@ border-right:0;border-bottom:1px solid var(--border);padding:10px}
 <input type="hidden" name="id" value="{{.ID}}"><button title="删除">×</button></form></div>{{end}}{{end}}
 <h4>我的邮箱</h4>
 {{range .Accounts}}
+<div class="acctgroup{{if eq .ID $.AccountID}} expanded{{end}}" data-acct="{{.ID}}"{{if eq .ID $.AccountID}} data-selected="1"{{end}}>
+<div class="acctrow">
+<button type="button" class="accttoggle" aria-expanded="{{if eq .ID $.AccountID}}true{{else}}false{{end}}" aria-label="展开/收起 {{.Email}} 的文件夹" title="展开/收起文件夹">▶</button>
 <a class="acct {{if and (eq .ID $.AccountID) (eq $.Folder "")}}active{{end}}" href="/?account={{.ID}}">
 <span class="dot" style="background:{{avatar .Email}}"></span>{{.Email}}
 {{$st := index $.SyncStatuses .ID}}<span class="syncdot {{$st.Mode}}" title="{{$st.Label}}{{if $st.Detail}}：{{$st.Detail}}{{end}}"></span>
 <span class="count" data-unread-account="{{.ID}}"{{with index $.AcctUnread .ID}}{{if not .}} style="display:none"{{end}}{{else}} style="display:none"{{end}}>{{index $.AcctUnread .ID}}</span></a>
+</div>
 {{with index $.NavFoldersByAccount .ID}}
 <div class="folders">
 {{range .}}<a class="{{if and (eq .AccountID $.AccountID) (eq .Name $.Folder)}}active{{end}}"
@@ -534,13 +554,38 @@ border-right:0;border-bottom:1px solid var(--border);padding:10px}
 {{if eq .SpecialUse "inbox"}}📥{{else if eq .SpecialUse "sent"}}📤{{else if eq .SpecialUse "drafts"}}📝{{else if eq .SpecialUse "trash"}}🗑{{else if eq .SpecialUse "junk"}}🚫{{else if eq .SpecialUse "archive"}}🗄{{else}}📁{{end}}
 {{.Label}}{{if .Unread}}<span class="count">{{.Unread}}</span>{{end}}</a>{{end}}
 </div>{{end}}
+</div>
 {{else}}<div class="muted" style="padding:4px 10px">还没有账号</div>{{end}}
-<div class="spacer"></div>
+</div>
+<div class="navbottom">
 <a class="item {{if eq .Page "settings"}}active{{end}}" href="/settings">⚙ 设置中心</a>
 <a class="item" href="/logout">退出登录</a>
+</div>
 </nav>
 <script>
 (function(){
+// Account folder collapse: default only the selected account is expanded
+// (server-rendered); user toggles are remembered in localStorage. The
+// selected account is always expanded on load.
+var KEY='youshu.nav.expanded';
+var saved={};
+try{saved=JSON.parse(localStorage.getItem(KEY)||'{}')||{}}catch(e){}
+function persist(){try{localStorage.setItem(KEY,JSON.stringify(saved))}catch(e){}}
+document.querySelectorAll('.acctgroup').forEach(function(g){
+  var id=g.getAttribute('data-acct');
+  var btn=g.querySelector('.accttoggle');
+  function apply(on){
+    g.classList.toggle('expanded',on);
+    if(btn)btn.setAttribute('aria-expanded',on?'true':'false');
+  }
+  if(g.getAttribute('data-selected')){apply(true);saved[id]=true;}
+  else if(id in saved){apply(!!saved[id]);}
+  if(btn)btn.addEventListener('click',function(){
+    var on=!g.classList.contains('expanded');
+    apply(on);saved[id]=on;persist();
+  });
+});
+persist();
 if(!window.EventSource)return;
 var es=new EventSource('/events');
 es.addEventListener('counts',function(e){
