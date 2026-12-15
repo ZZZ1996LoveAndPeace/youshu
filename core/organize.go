@@ -22,6 +22,13 @@ import (
 //     the account has none and the server allows CREATE.
 //   - Purge: permanently expunge (\Deleted + UID EXPUNGE/EXPUNGE).
 //     Irreversible; MCP requires the dedicated mail:purge permission.
+//
+// POP3 accounts: every organize operation is local-only (POP3 has no
+// flags/folders). Read/star flip local state; move/delete/archive
+// move between local folders; purge deletes the local row (the UIDL
+// stays remembered so the mail is not re-downloaded, and the server
+// copy is untouched unless the account's delete-after-download
+// policy already removed it at sync time). UI and MCP say so.
 
 // MarkFlagged stars/unstars a message, syncing \Flagged to the server.
 func (s *Service) MarkFlagged(messageID int64, flagged bool) error {
@@ -37,6 +44,9 @@ func (s *Service) storeFlag(messageID int64, flag string, add bool, local func(i
 	acct, err := s.Store.GetAccount(m.AccountID)
 	if err != nil {
 		return err
+	}
+	if acct.IsPOP3() {
+		return local(messageID) // POP3: local only, no server flags
 	}
 	c, err := s.connect(acct)
 	if err != nil {
@@ -62,6 +72,9 @@ func (s *Service) ResolveFolderName(accountID int64, ref string) (string, error)
 	}
 	if strings.EqualFold(ref, "INBOX") {
 		return "INBOX", nil
+	}
+	if acct, err := s.Store.GetAccount(accountID); err == nil && acct.IsPOP3() {
+		s.Store.EnsureLocalFolders(accountID)
 	}
 	folders, err := s.Store.ListFolders(accountID)
 	if err != nil {
@@ -258,6 +271,10 @@ func (s *Service) batchAccount(accountID int64, msgs []*Message, action, destRef
 		}
 		return
 	}
+	if acct.IsPOP3() {
+		s.batchAccountLocal(acct, msgs, action, destRef, res)
+		return
+	}
 	// Resolve destination for move-like actions before connecting.
 	dest := ""
 	switch action {
@@ -311,6 +328,62 @@ func (s *Service) batchAccount(accountID int64, msgs []*Message, action, destRef
 			continue
 		}
 		s.batchFolder(c, acct, group, action, dest, res)
+	}
+}
+
+// batchAccountLocal applies organize actions to POP3 mail entirely
+// locally: flags flip in the DB, move/delete/archive re-home rows
+// between local folders with fresh local UIDs, purge deletes rows
+// (UIDLs stay remembered; server copies untouched).
+func (s *Service) batchAccountLocal(acct *Account, msgs []*Message, action, destRef string, res *BatchResult) {
+	s.Store.EnsureLocalFolders(acct.ID)
+	res.Note = "POP3 账号：已读/星标/移动/删除仅本地生效，不同步服务器"
+	dest := ""
+	var err error
+	switch action {
+	case BatchMove:
+		dest, err = s.ResolveFolderName(acct.ID, destRef)
+	case BatchDelete:
+		dest = "Trash"
+	case BatchArchive:
+		dest = "Archive"
+	}
+	if err != nil {
+		for _, m := range msgs {
+			res.Errors[m.ID] = err.Error()
+		}
+		return
+	}
+	for _, m := range msgs {
+		switch action {
+		case BatchRead:
+			s.Store.SetMessageSeen(m.ID, true)
+		case BatchUnread:
+			s.Store.SetMessageSeen(m.ID, false)
+		case BatchStar:
+			s.Store.SetMessageFlagged(m.ID, true)
+		case BatchUnstar:
+			s.Store.SetMessageFlagged(m.ID, false)
+		case BatchMove, BatchDelete, BatchArchive:
+			if m.Folder == dest {
+				if action == BatchDelete {
+					res.Errors[m.ID] = "邮件已在回收站，彻底删除请用「彻底删除」"
+				} else {
+					res.Errors[m.ID] = "邮件已在目标文件夹"
+				}
+				continue
+			}
+			uid := s.Store.NextLocalUID(acct.ID, dest)
+			if err := s.Store.UpdateMessageFolderUID(m.ID, dest, uid); err != nil {
+				res.Errors[m.ID] = err.Error()
+			}
+		case BatchPurge:
+			if err := s.Store.DeleteMessageRow(m.ID); err != nil {
+				res.Errors[m.ID] = err.Error()
+			}
+		default:
+			res.Errors[m.ID] = fmt.Sprintf("未知操作 %q", action)
+		}
 	}
 }
 
@@ -414,19 +487,28 @@ func (s *Service) EnsureAttachments(messageID int64) ([]AttachmentMeta, error) {
 	if err != nil {
 		return nil, err
 	}
-	c, err := s.connect(acct)
-	if err != nil {
-		return nil, err
+	var raw []byte
+	if acct.IsPOP3() {
+		raw, err = s.pop3RetrieveRaw(acct, m.POP3UIDL)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		c, err := s.connect(acct)
+		if err != nil {
+			return nil, err
+		}
+		defer c.Close()
+		if _, err := c.Select(m.Folder); err != nil {
+			return nil, err
+		}
+		fetched, err := c.UIDFetch([]uint32{m.UID})
+		if err != nil || len(fetched) == 0 {
+			return nil, fmt.Errorf("拉取邮件失败: %v", err)
+		}
+		raw = fetched[0].Raw
 	}
-	defer c.Close()
-	if _, err := c.Select(m.Folder); err != nil {
-		return nil, err
-	}
-	fetched, err := c.UIDFetch([]uint32{m.UID})
-	if err != nil || len(fetched) == 0 {
-		return nil, fmt.Errorf("拉取邮件失败: %v", err)
-	}
-	parsed, err := ParseMessage(fetched[0].Raw)
+	parsed, err := ParseMessage(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -463,25 +545,37 @@ func (s *Service) DownloadAttachment(messageID, attachmentID int64) (filename, c
 	if err != nil {
 		return "", "", nil, err
 	}
-	c, err := s.connect(acct)
-	if err != nil {
-		return "", "", nil, err
-	}
-	defer c.Close()
-	if _, err := c.Select(m.Folder); err != nil {
-		return "", "", nil, err
-	}
-	rawPart, perr := c.UIDFetchPart(m.UID, att.PartID)
-	if perr == nil && len(rawPart) > 0 {
-		data = DecodeTransferBytes(rawPart, att.Encoding)
-	} else {
-		fetched, ferr := c.UIDFetch([]uint32{m.UID})
-		if ferr != nil || len(fetched) == 0 {
-			return "", "", nil, fmt.Errorf("附件拉取失败: %v", ferr)
+	if acct.IsPOP3() {
+		// No partial fetch in POP3: re-download by UIDL, extract part.
+		raw, rerr := s.pop3RetrieveRaw(acct, m.POP3UIDL)
+		if rerr != nil {
+			return "", "", nil, rerr
 		}
-		data, err = ExtractAttachmentData(fetched[0].Raw, att.PartID)
+		data, err = ExtractAttachmentData(raw, att.PartID)
 		if err != nil {
 			return "", "", nil, err
+		}
+	} else {
+		c, err := s.connect(acct)
+		if err != nil {
+			return "", "", nil, err
+		}
+		defer c.Close()
+		if _, err := c.Select(m.Folder); err != nil {
+			return "", "", nil, err
+		}
+		rawPart, perr := c.UIDFetchPart(m.UID, att.PartID)
+		if perr == nil && len(rawPart) > 0 {
+			data = DecodeTransferBytes(rawPart, att.Encoding)
+		} else {
+			fetched, ferr := c.UIDFetch([]uint32{m.UID})
+			if ferr != nil || len(fetched) == 0 {
+				return "", "", nil, fmt.Errorf("附件拉取失败: %v", ferr)
+			}
+			data, err = ExtractAttachmentData(fetched[0].Raw, att.PartID)
+			if err != nil {
+				return "", "", nil, err
+			}
 		}
 	}
 	if len(data) <= 50<<20 {

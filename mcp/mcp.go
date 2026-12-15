@@ -120,7 +120,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"protocolVersion": "2025-03-26",
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
 			"serverInfo":      map[string]any{"name": "youshu", "version": core.Version},
-			"instructions":    "YouShu aggregated mailbox. Tools enforce token permissions (mail:read / mail:organize / mail:send / mail:purge). Delete moves to trash; purge is permanent and needs mail:purge.",
+			"instructions":    "YouShu aggregated mailbox. Tools enforce token permissions (mail:read / mail:organize / mail:send / mail:purge). Delete moves to trash; purge is permanent and needs mail:purge. IMAP accounts sync in real time via IDLE when enabled; POP3 accounts have local-only read/star/move/delete state (no server sync) — results note this.",
 		})
 	case "notifications/initialized", "notifications/cancelled":
 		w.WriteHeader(http.StatusAccepted)
@@ -153,7 +153,7 @@ func schema(props map[string]any, required ...string) map[string]any {
 func prop(typ, desc string) map[string]any { return map[string]any{"type": typ, "description": desc} }
 
 var tools = []toolDef{
-	{"list_accounts", "List configured email accounts with unread counts.", schema(map[string]any{}), core.PermMailRead},
+	{"list_accounts", "List configured email accounts with unread counts, protocol (imap/pop3), IDLE/sync status and last new-mail time. POP3 accounts: organize state is local-only.", schema(map[string]any{}), core.PermMailRead},
 	{"list_messages", "List messages, newest first. Defaults to INBOX across accounts; pass folder (raw name from list_folders, needs account_id) for a specific folder, flagged_only for starred across folders.", schema(map[string]any{
 		"account_id":   prop("integer", "account id, omit for all accounts"),
 		"folder":       prop("string", "raw folder name (see list_folders); requires account_id"),
@@ -162,7 +162,7 @@ var tools = []toolDef{
 		"limit":        prop("integer", "max messages (default 50)"),
 		"offset":       prop("integer", "pagination offset"),
 	}), core.PermMailRead},
-	{"list_folders", "List folders per account with special-use kind (inbox/sent/drafts/trash/junk/archive), unread and total counts.", schema(map[string]any{
+	{"list_folders", "List folders per account with special-use kind (inbox/sent/drafts/trash/junk/archive), unread and total counts. POP3 accounts have only local INBOX/Trash/Archive.", schema(map[string]any{
 		"account_id": prop("integer", "account id, omit for all accounts"),
 	}), core.PermMailRead},
 	{"search_messages", "Full-text search across subject, sender and body.", schema(map[string]any{
@@ -174,29 +174,29 @@ var tools = []toolDef{
 	{"read_message", "Read one message including body text.", schema(map[string]any{
 		"message_id": prop("integer", "message id from list/search"),
 	}, "message_id"), core.PermMailRead},
-	{"mark_read", "Mark a message as read; syncs \\Seen back to the mail server.", schema(map[string]any{
+	{"mark_read", "Mark a message as read; syncs \\Seen back to the mail server (POP3 accounts: local only).", schema(map[string]any{
 		"message_id": prop("integer", "message id"),
 	}, "message_id"), core.PermMailOrganize},
-	{"mark_unread", "Mark a message as unread; syncs back to the mail server.", schema(map[string]any{
+	{"mark_unread", "Mark a message as unread; syncs back to the mail server (POP3 accounts: local only).", schema(map[string]any{
 		"message_id": prop("integer", "message id"),
 	}, "message_id"), core.PermMailOrganize},
-	{"mark_starred", "Star a message; syncs \\Flagged back to the mail server.", schema(map[string]any{
+	{"mark_starred", "Star a message; syncs \\Flagged back to the mail server (POP3 accounts: local only).", schema(map[string]any{
 		"message_id": prop("integer", "message id"),
 	}, "message_id"), core.PermMailOrganize},
-	{"mark_unstarred", "Remove the star from a message; syncs back to the mail server.", schema(map[string]any{
+	{"mark_unstarred", "Remove the star from a message; syncs back to the mail server (POP3 accounts: local only).", schema(map[string]any{
 		"message_id": prop("integer", "message id"),
 	}, "message_id"), core.PermMailOrganize},
-	{"move_message", "Move a message to another folder of the same account. folder accepts a raw name (list_folders), display name, or keyword inbox/sent/drafts/trash/junk/archive. Local message id may change.", schema(map[string]any{
+	{"move_message", "Move a message to another folder of the same account (POP3 accounts: local folders only, no server sync). folder accepts a raw name (list_folders), display name, or keyword inbox/sent/drafts/trash/junk/archive. Local message id may change.", schema(map[string]any{
 		"message_id": prop("integer", "message id"),
 		"folder":     prop("string", "destination folder"),
 	}, "message_id", "folder"), core.PermMailOrganize},
-	{"delete_message", "Delete a message: moves it to the account Trash folder. If the account has no trash folder, marks \\Deleted on the server and hides it locally (still on server until expunged). Use purge_message for permanent deletion.", schema(map[string]any{
+	{"delete_message", "Delete a message: moves it to the account Trash folder (POP3 accounts: local Trash only, server copy untouched). If the account has no trash folder, marks \\Deleted on the server and hides it locally (still on server until expunged). Use purge_message for permanent deletion.", schema(map[string]any{
 		"message_id": prop("integer", "message id"),
 	}, "message_id"), core.PermMailOrganize},
-	{"archive_message", "Move a message to the account Archive folder (created if missing and server allows).", schema(map[string]any{
+	{"archive_message", "Move a message to the account Archive folder (created if missing and server allows; POP3 accounts: local Archive only).", schema(map[string]any{
 		"message_id": prop("integer", "message id"),
 	}, "message_id"), core.PermMailOrganize},
-	{"purge_message", "PERMANENTLY delete a message from the server (expunge). Irreversible. Requires mail:purge.", schema(map[string]any{
+	{"purge_message", "PERMANENTLY delete a message from the server (expunge). Irreversible. Requires mail:purge. POP3 accounts: deletes only the local copy (server copy untouched, mail will not be re-downloaded).", schema(map[string]any{
 		"message_id": prop("integer", "message id"),
 	}, "message_id"), core.PermMailPurge},
 	{"list_attachments", "List attachment metadata (filename, size, part id) for a message. Bytes are downloaded in the web UI on demand.", schema(map[string]any{
@@ -288,6 +288,25 @@ func (h *Handler) callTool(w http.ResponseWriter, req rpcRequest, perms map[stri
 	strArg := func(k string) string { v, _ := args[k].(string); return v }
 
 	fail := func(err error) { toolResult(w, req.ID, map[string]any{"error": err.Error()}, true) }
+	// pop3Note flags local-only semantics in organize results.
+	pop3Note := func(messageID int64) string {
+		if m, err := h.svc.Store.GetMessage(messageID); err == nil {
+			if acct, err := h.svc.Store.GetAccount(m.AccountID); err == nil && acct.IsPOP3() {
+				return "POP3 account: applied locally only, not synced to server"
+			}
+		}
+		return ""
+	}
+	okResult := func(messageID int64, extra map[string]any) {
+		out := map[string]any{"ok": true}
+		for k, v := range extra {
+			out[k] = v
+		}
+		if note := pop3Note(messageID); note != "" {
+			out["note"] = note
+		}
+		toolResult(w, req.ID, out, false)
+	}
 
 	switch def.Name {
 	case "list_accounts":
@@ -298,12 +317,18 @@ func (h *Handler) callTool(w http.ResponseWriter, req rpcRequest, perms map[stri
 		}
 		type acctOut struct {
 			*core.Account
-			Unread int `json:"unread_count"`
+			Unread     int                    `json:"unread_count"`
+			SyncStatus core.AccountSyncStatus `json:"sync_status"`
+			Note       string                 `json:"note,omitempty"`
 		}
 		out := []acctOut{}
 		for _, a := range accounts {
 			n, _ := h.svc.Store.UnreadCount(a.ID)
-			out = append(out, acctOut{a, n})
+			note := ""
+			if a.IsPOP3() {
+				note = "POP3: read/star/move/delete are local-only, no server sync; sending via SMTP"
+			}
+			out = append(out, acctOut{a, n, h.svc.SyncStatusFor(a), note})
 		}
 		toolResult(w, req.ID, map[string]any{"accounts": out}, false)
 	case "list_messages", "search_messages":
@@ -345,7 +370,7 @@ func (h *Handler) callTool(w http.ResponseWriter, req rpcRequest, perms map[stri
 			fail(err)
 			return
 		}
-		toolResult(w, req.ID, map[string]any{"ok": true}, false)
+		okResult(intArg("message_id"), nil)
 	case "list_folders":
 		folders, err := h.svc.Store.ListFolders(intArg("account_id"))
 		if err != nil {
@@ -361,31 +386,50 @@ func (h *Handler) callTool(w http.ResponseWriter, req rpcRequest, perms map[stri
 			fail(err)
 			return
 		}
-		toolResult(w, req.ID, map[string]any{"ok": true}, false)
+		okResult(intArg("message_id"), nil)
 	case "move_message":
+		note := pop3Note(intArg("message_id"))
 		if err := h.svc.MoveMessage(intArg("message_id"), strArg("folder")); err != nil {
 			fail(err)
 			return
 		}
-		toolResult(w, req.ID, map[string]any{"ok": true, "note": "local message id may have changed; re-list to confirm"}, false)
+		if note == "" {
+			note = "local message id may have changed; re-list to confirm"
+		}
+		toolResult(w, req.ID, map[string]any{"ok": true, "note": note}, false)
 	case "delete_message":
+		note := pop3Note(intArg("message_id"))
 		if err := h.svc.DeleteMessage(intArg("message_id")); err != nil {
 			fail(err)
 			return
 		}
-		toolResult(w, req.ID, map[string]any{"ok": true, "note": "moved to trash, or marked \\Deleted+hidden when the account has no trash folder"}, false)
+		if note == "" {
+			note = "moved to trash, or marked \\Deleted+hidden when the account has no trash folder"
+		}
+		toolResult(w, req.ID, map[string]any{"ok": true, "note": note}, false)
 	case "archive_message":
+		note := pop3Note(intArg("message_id"))
 		if err := h.svc.ArchiveMessage(intArg("message_id")); err != nil {
 			fail(err)
 			return
 		}
-		toolResult(w, req.ID, map[string]any{"ok": true}, false)
+		out := map[string]any{"ok": true}
+		if note != "" {
+			out["note"] = note
+		}
+		toolResult(w, req.ID, out, false)
 	case "purge_message":
+		note := pop3Note(intArg("message_id"))
 		if err := h.svc.PurgeMessage(intArg("message_id")); err != nil {
 			fail(err)
 			return
 		}
-		toolResult(w, req.ID, map[string]any{"ok": true, "note": "permanently expunged from server"}, false)
+		if note == "" {
+			note = "permanently expunged from server"
+		} else {
+			note = "POP3 account: local copy deleted, server copy untouched, will not be re-downloaded"
+		}
+		toolResult(w, req.ID, map[string]any{"ok": true, "note": note}, false)
 	case "list_attachments":
 		atts, err := h.svc.EnsureAttachments(intArg("message_id"))
 		if err != nil {

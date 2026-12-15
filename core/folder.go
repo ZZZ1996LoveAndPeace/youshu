@@ -357,3 +357,21 @@ func (s *Store) FolderMessageUIDs(accountID int64, folder string) (map[uint32]in
 	}
 	return out, rows.Err()
 }
+
+// EnsureLocalFolders creates the local-only folders a POP3 account
+// organizes into (POP3 has no server folders): INBOX plus Trash and
+// Archive for local delete/archive/move. Existing rows (e.g. from a
+// previous IMAP life) are kept as-is.
+func (s *Store) EnsureLocalFolders(accountID int64) error {
+	for _, f := range []struct{ name, special string }{
+		{"INBOX", FolderInbox},
+		{"Trash", FolderTrash},
+		{"Archive", FolderArchive},
+	} {
+		if _, err := s.db.Exec(`INSERT OR IGNORE INTO folders(account_id,name,display_name,special_use,selectable)
+			VALUES(?,?,?,?,1)`, accountID, f.name, f.name, f.special); err != nil {
+			return err
+		}
+	}
+	return nil
+}

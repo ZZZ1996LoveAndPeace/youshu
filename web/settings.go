@@ -118,27 +118,34 @@ func (h *Handler) saveSignature(w http.ResponseWriter, r *http.Request) {
 
 // accountForm is the add/edit account form state.
 type accountForm struct {
-	ID              int64
-	Email           string
-	DisplayName     string
-	Provider        string
-	Protocol        string
-	IMAPHost        string
-	IMAPPort        int
-	IMAPSecurity    string
-	SMTPHost        string
-	SMTPPort        int
-	SMTPSecurity    string
-	SyncIntervalMin int
-	HistoryRange    string
-	Signature       string
-	DefaultBCC      string
+	ID               int64
+	Email            string
+	DisplayName      string
+	Provider         string
+	Protocol         string
+	IMAPHost         string
+	IMAPPort         int
+	IMAPSecurity     string
+	IdleEnabled      bool
+	POP3Host         string
+	POP3Port         int
+	POP3Security     string
+	POP3DeletePolicy string
+	SMTPHost         string
+	SMTPPort         int
+	SMTPSecurity     string
+	SyncIntervalMin  int
+	HistoryRange     string
+	Signature        string
+	DefaultBCC       string
 }
 
 func formFromAccount(a *core.Account) accountForm {
 	return accountForm{
 		ID: a.ID, Email: a.Email, DisplayName: a.DisplayName, Provider: a.Provider,
 		Protocol: a.Protocol, IMAPHost: a.IMAPHost, IMAPPort: a.IMAPPort, IMAPSecurity: a.IMAPSecurity,
+		IdleEnabled: a.IdleEnabled, POP3Host: a.POP3Host, POP3Port: a.POP3Port,
+		POP3Security: a.POP3Security, POP3DeletePolicy: a.POP3DeletePolicy,
 		SMTPHost: a.SMTPHost, SMTPPort: a.SMTPPort, SMTPSecurity: a.SMTPSecurity,
 		SyncIntervalMin: a.SyncIntervalMin, HistoryRange: string(a.HistoryRange),
 		Signature: a.Signature, DefaultBCC: a.DefaultBCC,
@@ -148,28 +155,36 @@ func formFromAccount(a *core.Account) accountForm {
 func formFromRequest(r *http.Request) accountForm {
 	atoi := func(k string) int { n, _ := strconv.Atoi(r.FormValue(k)); return n }
 	return accountForm{
-		ID:              int64(atoi("id")),
-		Email:           strings.TrimSpace(r.FormValue("email")),
-		DisplayName:     strings.TrimSpace(r.FormValue("display_name")),
-		Provider:        r.FormValue("provider"),
-		Protocol:        r.FormValue("protocol"),
-		IMAPHost:        strings.TrimSpace(r.FormValue("imap_host")),
-		IMAPPort:        atoi("imap_port"),
-		IMAPSecurity:    r.FormValue("imap_security"),
-		SMTPHost:        strings.TrimSpace(r.FormValue("smtp_host")),
-		SMTPPort:        atoi("smtp_port"),
-		SMTPSecurity:    r.FormValue("smtp_security"),
-		SyncIntervalMin: atoi("sync_interval_min"),
-		HistoryRange:    r.FormValue("history_range"),
-		Signature:       r.FormValue("signature"),
-		DefaultBCC:      strings.TrimSpace(r.FormValue("default_bcc")),
+		ID:               int64(atoi("id")),
+		Email:            strings.TrimSpace(r.FormValue("email")),
+		DisplayName:      strings.TrimSpace(r.FormValue("display_name")),
+		Provider:         r.FormValue("provider"),
+		Protocol:         r.FormValue("protocol"),
+		IMAPHost:         strings.TrimSpace(r.FormValue("imap_host")),
+		IMAPPort:         atoi("imap_port"),
+		IMAPSecurity:     r.FormValue("imap_security"),
+		IdleEnabled:      r.FormValue("idle_enabled") == "1",
+		POP3Host:         strings.TrimSpace(r.FormValue("pop3_host")),
+		POP3Port:         atoi("pop3_port"),
+		POP3Security:     r.FormValue("pop3_security"),
+		POP3DeletePolicy: r.FormValue("pop3_delete_policy"),
+		SMTPHost:         strings.TrimSpace(r.FormValue("smtp_host")),
+		SMTPPort:         atoi("smtp_port"),
+		SMTPSecurity:     r.FormValue("smtp_security"),
+		SyncIntervalMin:  atoi("sync_interval_min"),
+		HistoryRange:     r.FormValue("history_range"),
+		Signature:        r.FormValue("signature"),
+		DefaultBCC:       strings.TrimSpace(r.FormValue("default_bcc")),
 	}
 }
 
 func (f accountForm) input(authCode string) core.AccountInput {
+	idle := f.IdleEnabled
 	return core.AccountInput{
 		Email: f.Email, DisplayName: f.DisplayName, Provider: f.Provider, Protocol: f.Protocol,
 		IMAPHost: f.IMAPHost, IMAPPort: f.IMAPPort, IMAPSecurity: f.IMAPSecurity,
+		IdleEnabled: &idle, POP3Host: f.POP3Host, POP3Port: f.POP3Port,
+		POP3Security: f.POP3Security, POP3DeletePolicy: f.POP3DeletePolicy,
 		SMTPHost: f.SMTPHost, SMTPPort: f.SMTPPort, SMTPSecurity: f.SMTPSecurity,
 		SyncIntervalMin: f.SyncIntervalMin, Signature: f.Signature, DefaultBCC: f.DefaultBCC,
 		HistoryRange: core.HistoryRange(f.HistoryRange), AuthCode: authCode,
@@ -180,6 +195,7 @@ func (h *Handler) accountFormPage(w http.ResponseWriter, r *http.Request) {
 	data := h.settingsData("accounts")
 	id, _ := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64)
 	form := accountForm{Provider: "qq", Protocol: "imap", IMAPSecurity: "ssl", SMTPSecurity: "ssl",
+		IdleEnabled: true, POP3Security: "ssl", POP3DeletePolicy: core.POP3DeleteNever,
 		SyncIntervalMin: 5, HistoryRange: "90d"}
 	if id > 0 {
 		a, err := h.svc.Store.GetAccount(id)
@@ -191,6 +207,7 @@ func (h *Handler) accountFormPage(w http.ResponseWriter, r *http.Request) {
 	} else {
 		p := core.ProviderByID(form.Provider)
 		form.IMAPHost, form.IMAPPort = p.IMAPHost, p.IMAPPort
+		form.POP3Host, form.POP3Port = p.POP3Host, p.POP3Port
 		form.SMTPHost, form.SMTPPort = p.SMTPHost, p.SMTPPort
 	}
 	data["Form"] = form
@@ -235,18 +252,23 @@ func (h *Handler) diagnoseAccount(w http.ResponseWriter, r *http.Request) {
 	if authCode == "" && form.ID > 0 {
 		authCode, _ = h.svc.Store.AccountAuthCode(form.ID)
 	}
-	host, port := form.IMAPHost, form.IMAPPort
-	if host == "" {
+	host, port, security := form.IMAPHost, form.IMAPPort, form.IMAPSecurity
+	if form.Protocol == core.ProtocolPOP3 {
+		host, port, security = form.POP3Host, form.POP3Port, form.POP3Security
+		if host == "" {
+			host, port = core.POP3Preset(form.Provider, form.Email)
+		}
+	} else if host == "" {
 		host, port = core.ProviderPreset(form.Provider, form.Email)
 	}
-	steps := core.Diagnose(form.Email, host, port, authCode)
+	steps := core.DiagnoseAccount(form.Protocol, form.Email, host, port, security, authCode)
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	json.NewEncoder(w).Encode(map[string]any{"steps": steps})
 }
 
 func (h *Handler) deleteAccount(w http.ResponseWriter, r *http.Request) {
 	id, _ := strconv.ParseInt(r.FormValue("id"), 10, 64)
-	h.svc.Store.DeleteAccount(id)
+	h.svc.DeleteAccount(id)
 	http.Redirect(w, r, "/settings/accounts?ok=账号已删除", http.StatusSeeOther)
 }
 
@@ -383,4 +405,66 @@ func humanBytes(n int64) string {
 	default:
 		return fmt.Sprintf("%d B", n)
 	}
+}
+
+// --- 提醒（Webhook） ---
+
+func (h *Handler) settingsNotify(w http.ResponseWriter, r *http.Request) {
+	data := h.settingsData("notify")
+	flash(data, r)
+	cfg := core.LoadNotifyConfig(h.svc.Store)
+	data["Notify"] = cfg
+	data["NotifyKeywords"] = strings.Join(cfg.Keywords, ", ")
+	data["NotifySenders"] = strings.Join(cfg.Senders, ", ")
+	state, at := core.WebhookLastResult(h.svc.Store)
+	data["WebhookLastState"] = state
+	data["WebhookLastAt"] = at
+	h.render(w, "settings_notify", data)
+}
+
+func notifyConfigFromRequest(r *http.Request) core.NotifyConfig {
+	split := func(s string) []string {
+		var out []string
+		for _, part := range strings.FieldsFunc(s, func(c rune) bool {
+			return c == ',' || c == '，' || c == '\n' || c == ';' || c == '；'
+		}) {
+			if part = strings.TrimSpace(part); part != "" {
+				out = append(out, part)
+			}
+		}
+		return out
+	}
+	return core.NotifyConfig{
+		Enabled:  r.FormValue("webhook_enabled") == "1",
+		URL:      strings.TrimSpace(r.FormValue("webhook_url")),
+		Headers:  r.FormValue("webhook_headers"),
+		Keywords: split(r.FormValue("keywords")),
+		Senders:  split(r.FormValue("senders")),
+	}
+}
+
+func (h *Handler) saveNotify(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", 405)
+		return
+	}
+	if err := core.SaveNotifyConfig(h.svc.Store, notifyConfigFromRequest(r)); err != nil {
+		http.Redirect(w, r, "/settings/notify?err="+err.Error(), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/settings/notify?ok=提醒设置已保存", http.StatusSeeOther)
+}
+
+// testNotify sends a test event with the form's current (possibly
+// unsaved) configuration.
+func (h *Handler) testNotify(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", 405)
+		return
+	}
+	if err := h.svc.SendTestWebhook(notifyConfigFromRequest(r)); err != nil {
+		http.Redirect(w, r, "/settings/notify?err=测试发送失败："+err.Error(), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/settings/notify?ok=测试通知已发送，对方返回成功", http.StatusSeeOther)
 }

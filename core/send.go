@@ -134,6 +134,11 @@ func (s *Service) send(acct *Account, o *Outgoing, source string) (*SentMail, er
 var sentFolderCandidates = []string{"Sent", "Sent Messages", "已发送", "已发送邮件", "INBOX.Sent"}
 
 func (s *Service) appendToSent(acct *Account, raw []byte) string {
+	if acct.IsPOP3() {
+		// Sending still goes through SMTP; POP3 has no server Sent
+		// folder to APPEND to, so the audit record is local only.
+		return "local-only: POP3 账号无服务器 Sent 文件夹，仅本地留痕"
+	}
 	c, err := s.connect(acct)
 	if err != nil {
 		return "failed: " + err.Error()

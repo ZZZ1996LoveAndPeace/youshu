@@ -32,14 +32,18 @@ type fakeServer struct {
 	folders   map[string]*fakeFolder
 	moveCap   bool
 	uidPlus   bool
+	idleCap   bool
 	commands  []string
 	partFetch int
 	ln        net.Listener
+	idleConns map[net.Conn]bool
+	idleCount int // times a client entered IDLE
 }
 
 func newFakeServer(t *testing.T, moveCap bool) *fakeServer {
 	t.Helper()
-	fs := &fakeServer{folders: map[string]*fakeFolder{}, moveCap: moveCap, uidPlus: true}
+	fs := &fakeServer{folders: map[string]*fakeFolder{}, moveCap: moveCap, uidPlus: true,
+		idleConns: map[net.Conn]bool{}}
 	fs.addFolder("INBOX", `\HasNoChildren`)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -84,6 +88,9 @@ func (fs *fakeServer) caps() string {
 	if fs.uidPlus {
 		c += " UIDPLUS"
 	}
+	if fs.idleCap {
+		c += " IDLE"
+	}
 	return c
 }
 
@@ -101,6 +108,21 @@ func (fs *fakeServer) dial(host string, port int) (*IMAPClient, error) {
 	}
 	c.noteCaps(line)
 	return c, nil
+}
+
+// pushExists simulates a server IDLE push to all idling clients.
+func (fs *fakeServer) pushExists(n int) {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	for conn := range fs.idleConns {
+		fmt.Fprintf(conn, "* %d EXISTS\r\n", n)
+	}
+}
+
+func (fs *fakeServer) idlingClients() int {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	return len(fs.idleConns)
 }
 
 func parseQuoted(s string) []string {
@@ -193,6 +215,33 @@ func (fs *fakeServer) handle(conn net.Conn) {
 			fmt.Fprintf(conn, "%s OK done\r\n", tag)
 		case "UID":
 			fs.handleUID(conn, tag, fields, line, selected)
+		case "IDLE":
+			if !fs.idleCap {
+				fmt.Fprintf(conn, "%s NO IDLE not supported\r\n", tag)
+				continue
+			}
+			fs.mu.Lock()
+			fs.idleConns[conn] = true
+			fs.idleCount++
+			fs.mu.Unlock()
+			fmt.Fprintf(conn, "+ idling\r\n")
+			// Wait for DONE (untagged pushes go out via pushExists).
+			for {
+				l2, err := r.ReadString('\n')
+				if err != nil {
+					fs.mu.Lock()
+					delete(fs.idleConns, conn)
+					fs.mu.Unlock()
+					return
+				}
+				if strings.TrimSpace(l2) == "DONE" {
+					break
+				}
+			}
+			fs.mu.Lock()
+			delete(fs.idleConns, conn)
+			fs.mu.Unlock()
+			fmt.Fprintf(conn, "%s OK IDLE terminated\r\n", tag)
 		case "LOGOUT":
 			fmt.Fprintf(conn, "* BYE bye\r\n%s OK done\r\n", tag)
 			return
@@ -688,7 +737,7 @@ func TestMigrateV4ToV5(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store2.Close()
-	if v := store2.GetSettingDefault("schema_version", ""); v != "5" {
+	if v := store2.GetSettingDefault("schema_version", ""); v != "6" {
 		t.Errorf("schema=%q", v)
 	}
 	f, err := store2.GetFolder(acct.ID, "INBOX")

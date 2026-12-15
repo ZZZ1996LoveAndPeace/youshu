@@ -98,6 +98,11 @@ func (h *Handler) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/settings/token/delete", h.guard(h.deleteToken))
 	mux.HandleFunc("/settings/system", h.guard(h.settingsSystem))
 	mux.HandleFunc("/settings/system/sync-all", h.guard(h.syncAll))
+	mux.HandleFunc("/settings/notify", h.guard(h.settingsNotify))
+	mux.HandleFunc("/settings/notify/save", h.guard(h.saveNotify))
+	mux.HandleFunc("/settings/notify/test", h.guard(h.testNotify))
+	// Live unread-badge refresh (SSE fed by core new-mail events).
+	mux.HandleFunc("/events", h.guard(h.events))
 	// Legacy paths (v0.2 bookmarks).
 	mux.HandleFunc("/accounts", h.guard(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/settings/accounts", http.StatusSeeOther)
@@ -192,12 +197,26 @@ func (h *Handler) navData() map[string]any {
 			}
 		}
 	}
+	// Nav folders: POP3 accounts only expose INBOX in the nav (their
+	// Trash/Archive are local organize targets, reachable via the
+	// move menu); IMAP accounts show all folders.
+	navFolders := map[int64][]*core.Folder{}
+	for _, a := range accounts {
+		for _, f := range foldersByAccount[a.ID] {
+			if a.IsPOP3() && f.Name != "INBOX" {
+				continue
+			}
+			navFolders[a.ID] = append(navFolders[a.ID], f)
+		}
+	}
 	return map[string]any{
 		"Accounts": accounts, "AcctUnread": acctUnread,
-		"Counts":           counts{total, unread, flagged, attach},
-		"DraftCount":       draftCount,
-		"FoldersByAccount": foldersByAccount,
-		"View":             "all", "AccountID": int64(0), "Folder": "", "Page": "",
+		"Counts":              counts{total, unread, flagged, attach},
+		"DraftCount":          draftCount,
+		"FoldersByAccount":    foldersByAccount,
+		"NavFoldersByAccount": navFolders,
+		"SyncStatuses":        h.svc.AccountStatuses(),
+		"View":                "all", "AccountID": int64(0), "Folder": "", "Page": "",
 	}
 }
 
@@ -358,6 +377,13 @@ func (h *Handler) inbox(w http.ResponseWriter, r *http.Request) {
 	}
 	data["Title"] = title
 	data["IsTrash"] = isTrash
+	// POP3 hints: organize state is local-only for these accounts.
+	data["AccountIsPOP3"] = false
+	if accountID > 0 {
+		if acct, err := h.svc.Store.GetAccount(accountID); err == nil && acct.IsPOP3() {
+			data["AccountIsPOP3"] = true
+		}
+	}
 
 	// Selected message for the reading pane.
 	if id, _ := strconv.ParseInt(q.Get("id"), 10, 64); id > 0 {
@@ -391,6 +417,10 @@ func (h *Handler) inbox(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			data["M"] = m
+			data["MIsPOP3"] = false
+			if acct, err := h.svc.Store.GetAccount(m.AccountID); err == nil && acct.IsPOP3() {
+				data["MIsPOP3"] = true
+			}
 			data["SelfURL"] = mkURL(page, id)
 			if f, err := h.svc.Store.GetFolder(m.AccountID, m.Folder); err == nil {
 				data["MInTrash"] = f.SpecialUse == core.FolderTrash

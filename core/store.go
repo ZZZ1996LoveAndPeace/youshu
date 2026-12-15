@@ -86,6 +86,11 @@ func (s *Store) migrate() error {
 		s.db.Exec(`CREATE TRIGGER IF NOT EXISTS msg_ad AFTER DELETE ON messages BEGIN
 			INSERT INTO messages_fts(messages_fts, rowid, subject, from_addr, body_text) VALUES('delete', old.id, old.subject, old.from_addr, old.body_text); END`)
 	}
+	// v6 columns first: earlier migrations' backfills read accounts
+	// through ListAccounts, which selects the newest columns.
+	if err := s.migrateV6Columns(); err != nil {
+		return err
+	}
 	if err := s.migrateV2(); err != nil {
 		return err
 	}
@@ -95,7 +100,85 @@ func (s *Store) migrate() error {
 	if err := s.migrateV4(); err != nil {
 		return err
 	}
-	return s.migrateV5()
+	if err := s.migrateV5(); err != nil {
+		return err
+	}
+	return s.migrateV6()
+}
+
+// migrateV6 (v0.6.0): real-time + protocol completion — per-account
+// IMAP IDLE switch, POP3 server settings + deletion policy, POP3 UIDL
+// dedup table (remembered even after local deletion so mail is never
+// re-downloaded), message POP3 UIDL, and last-new-mail timestamp.
+// Purely additive: existing accounts/messages/tokens/drafts untouched;
+// existing IMAP accounts get IDLE on and POP3 presets backfilled.
+func (s *Store) migrateV6() error {
+	if err := s.migrateV6Columns(); err != nil {
+		return err
+	}
+	if v, ok := s.GetSetting("schema_version"); ok && v >= "6" {
+		return nil
+	}
+	// Backfill POP3 presets so switching an existing account to POP3
+	// in the edit form starts from the right server.
+	accounts, err := s.ListAccounts()
+	if err != nil {
+		return err
+	}
+	for _, a := range accounts {
+		if a.POP3Host == "" {
+			host, port := POP3Preset(a.Provider, a.Email)
+			if _, err := s.db.Exec(`UPDATE accounts SET pop3_host=?, pop3_port=? WHERE id=?`, host, port, a.ID); err != nil {
+				return err
+			}
+		}
+	}
+	return s.SetSetting("schema_version", "6")
+}
+
+// migrateV6Columns adds the v6 columns/tables (idempotent).
+func (s *Store) migrateV6Columns() error {
+	addCol := func(table, col, decl string) error {
+		var n int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info(?) WHERE name=?`, table, col).Scan(&n); err != nil {
+			return err
+		}
+		if n == 0 {
+			if _, err := s.db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + col + ` ` + decl); err != nil {
+				return fmt.Errorf("migrate v6: %w", err)
+			}
+		}
+		return nil
+	}
+	cols := []struct{ table, col, decl string }{
+		{"accounts", "idle_enabled", `INTEGER NOT NULL DEFAULT 1`},
+		{"accounts", "pop3_host", `TEXT NOT NULL DEFAULT ''`},
+		{"accounts", "pop3_port", `INTEGER NOT NULL DEFAULT 995`},
+		{"accounts", "pop3_security", `TEXT NOT NULL DEFAULT 'ssl'`},
+		{"accounts", "pop3_delete_policy", `TEXT NOT NULL DEFAULT 'never'`},
+		{"accounts", "last_new_mail_at", `INTEGER`},
+		{"messages", "pop3_uidl", `TEXT NOT NULL DEFAULT ''`},
+	}
+	for _, c := range cols {
+		if err := addCol(c.table, c.col, c.decl); err != nil {
+			return err
+		}
+	}
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS pop3_uidls(
+			account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+			uidl TEXT NOT NULL,
+			first_seen_at INTEGER NOT NULL,
+			PRIMARY KEY(account_id, uidl))`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_msg_pop3_uidl
+			ON messages(account_id, pop3_uidl) WHERE pop3_uidl<>''`,
+	}
+	for _, q := range stmts {
+		if _, err := s.db.Exec(q); err != nil {
+			return fmt.Errorf("migrate v6: %w", err)
+		}
+	}
+	return nil
 }
 
 // migrateV5 (v0.5.0): organize system — per-account folders with
@@ -368,8 +451,9 @@ func normalizeInput(in *AccountInput) {
 	if in.Provider == "" {
 		in.Provider = GuessProvider(in.Email)
 	}
-	if in.Protocol == "" {
-		in.Protocol = "imap"
+	in.Protocol = strings.ToLower(strings.TrimSpace(in.Protocol))
+	if in.Protocol != ProtocolPOP3 {
+		in.Protocol = ProtocolIMAP
 	}
 	if in.IMAPHost == "" {
 		in.IMAPHost, in.IMAPPort = ProviderPreset(in.Provider, in.Email)
@@ -379,6 +463,18 @@ func normalizeInput(in *AccountInput) {
 	}
 	if in.IMAPSecurity == "" {
 		in.IMAPSecurity = "ssl"
+	}
+	if in.POP3Host == "" {
+		in.POP3Host, in.POP3Port = POP3Preset(in.Provider, in.Email)
+	}
+	if in.POP3Port == 0 {
+		in.POP3Port = 995
+	}
+	if in.POP3Security == "" {
+		in.POP3Security = "ssl"
+	}
+	if in.POP3DeletePolicy != POP3DeleteAfterDownload {
+		in.POP3DeletePolicy = POP3DeleteNever
 	}
 	if in.SMTPHost == "" {
 		in.SMTPHost, in.SMTPPort = SMTPPreset(in.Provider, in.Email)
@@ -411,10 +507,16 @@ func (s *Store) CreateAccountFull(in AccountInput) (*Account, error) {
 	if err != nil {
 		return nil, err
 	}
+	idle := 1
+	if in.IdleEnabled != nil && !*in.IdleEnabled {
+		idle = 0
+	}
 	res, err := s.db.Exec(`INSERT INTO accounts(email,display_name,provider,protocol,imap_host,imap_port,imap_security,
+		idle_enabled,pop3_host,pop3_port,pop3_security,pop3_delete_policy,
 		smtp_host,smtp_port,smtp_security,sync_interval_min,signature,default_bcc,auth_code_enc,history_range,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		in.Email, in.DisplayName, in.Provider, in.Protocol, in.IMAPHost, in.IMAPPort, in.IMAPSecurity,
+		idle, in.POP3Host, in.POP3Port, in.POP3Security, in.POP3DeletePolicy,
 		in.SMTPHost, in.SMTPPort, in.SMTPSecurity, in.SyncIntervalMin, in.Signature, in.DefaultBCC,
 		enc, string(in.HistoryRange), time.Now().Unix())
 	if err != nil {
@@ -438,20 +540,27 @@ func (s *Store) UpdateAccount(id int64, in AccountInput) (*Account, error) {
 			return nil, err
 		}
 	}
+	idle := old.IdleEnabled
+	if in.IdleEnabled != nil {
+		idle = *in.IdleEnabled
+	}
 	_, err = s.db.Exec(`UPDATE accounts SET email=?,display_name=?,provider=?,protocol=?,
-		imap_host=?,imap_port=?,imap_security=?,smtp_host=?,smtp_port=?,smtp_security=?,
+		imap_host=?,imap_port=?,imap_security=?,idle_enabled=?,
+		pop3_host=?,pop3_port=?,pop3_security=?,pop3_delete_policy=?,
+		smtp_host=?,smtp_port=?,smtp_security=?,
 		sync_interval_min=?,signature=?,default_bcc=?,history_range=?,
 		auth_code_enc=CASE WHEN ?<>'' THEN ? ELSE auth_code_enc END,
-		last_uid=CASE WHEN email<>? OR imap_host<>? THEN 0 ELSE last_uid END
+		last_uid=CASE WHEN email<>? OR imap_host<>? OR protocol<>? THEN 0 ELSE last_uid END
 		WHERE id=?`,
 		in.Email, in.DisplayName, in.Provider, in.Protocol,
-		in.IMAPHost, in.IMAPPort, in.IMAPSecurity, in.SMTPHost, in.SMTPPort, in.SMTPSecurity,
+		in.IMAPHost, in.IMAPPort, in.IMAPSecurity, b2i(idle),
+		in.POP3Host, in.POP3Port, in.POP3Security, in.POP3DeletePolicy,
+		in.SMTPHost, in.SMTPPort, in.SMTPSecurity,
 		in.SyncIntervalMin, in.Signature, in.DefaultBCC, string(in.HistoryRange),
-		enc, enc, in.Email, in.IMAPHost, id)
+		enc, enc, in.Email, in.IMAPHost, in.Protocol, id)
 	if err != nil {
 		return nil, err
 	}
-	_ = old
 	return s.GetAccount(id)
 }
 
@@ -465,25 +574,33 @@ func (s *Store) UpdateAccountSignature(id int64, signature, defaultBCC string) e
 func scanAccount(row interface{ Scan(...any) error }) (*Account, error) {
 	var a Account
 	var hr string
-	var lastSync sql.NullInt64
+	var idle int
+	var lastSync, lastNewMail sql.NullInt64
 	var created int64
 	err := row.Scan(&a.ID, &a.Email, &a.DisplayName, &a.Provider, &a.Protocol,
-		&a.IMAPHost, &a.IMAPPort, &a.IMAPSecurity, &a.SMTPHost, &a.SMTPPort, &a.SMTPSecurity,
+		&a.IMAPHost, &a.IMAPPort, &a.IMAPSecurity, &idle,
+		&a.POP3Host, &a.POP3Port, &a.POP3Security, &a.POP3DeletePolicy,
+		&a.SMTPHost, &a.SMTPPort, &a.SMTPSecurity,
 		&a.SyncIntervalMin, &a.Signature, &a.DefaultBCC,
-		&hr, &a.LastUID, &lastSync, &a.LastError, &created)
+		&hr, &a.LastUID, &lastSync, &lastNewMail, &a.LastError, &created)
 	if err != nil {
 		return nil, err
 	}
+	a.IdleEnabled = idle == 1
 	a.HistoryRange = HistoryRange(hr)
 	a.CreatedAt = time.Unix(created, 0)
 	if lastSync.Valid {
 		t := time.Unix(lastSync.Int64, 0)
 		a.LastSyncAt = &t
 	}
+	if lastNewMail.Valid {
+		t := time.Unix(lastNewMail.Int64, 0)
+		a.LastNewMailAt = &t
+	}
 	return &a, nil
 }
 
-const accountCols = `id,email,display_name,provider,protocol,imap_host,imap_port,imap_security,smtp_host,smtp_port,smtp_security,sync_interval_min,signature,default_bcc,history_range,last_uid,last_sync_at,last_error,created_at`
+const accountCols = `id,email,display_name,provider,protocol,imap_host,imap_port,imap_security,idle_enabled,pop3_host,pop3_port,pop3_security,pop3_delete_policy,smtp_host,smtp_port,smtp_security,sync_interval_min,signature,default_bcc,history_range,last_uid,last_sync_at,last_new_mail_at,last_error,created_at`
 
 func (s *Store) GetAccount(id int64) (*Account, error) {
 	return scanAccount(s.db.QueryRow(`SELECT `+accountCols+` FROM accounts WHERE id=?`, id))
@@ -536,8 +653,8 @@ func (s *Store) UpsertMessage(m *Message) error {
 	if m.FromName == "" && m.From != "" {
 		m.FromName, m.FromEmail = parseFrom(m.From)
 	}
-	_, err := s.db.Exec(`INSERT INTO messages(account_id,folder,uid,message_id,subject,from_addr,from_name,from_email,to_addr,date,snippet,body_text,body_html,seen,flagged,deleted,has_attach,size)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+	_, err := s.db.Exec(`INSERT INTO messages(account_id,folder,uid,message_id,subject,from_addr,from_name,from_email,to_addr,date,snippet,body_text,body_html,seen,flagged,deleted,has_attach,size,pop3_uidl)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(account_id,folder,uid) DO UPDATE SET
 			message_id=excluded.message_id, subject=excluded.subject,
 			from_addr=excluded.from_addr, from_name=excluded.from_name,
@@ -546,21 +663,90 @@ func (s *Store) UpsertMessage(m *Message) error {
 			snippet=excluded.snippet, body_text=excluded.body_text,
 			body_html=excluded.body_html, seen=excluded.seen,
 			flagged=excluded.flagged, deleted=excluded.deleted,
-			has_attach=excluded.has_attach, size=excluded.size`,
+			has_attach=excluded.has_attach, size=excluded.size,
+			pop3_uidl=CASE WHEN excluded.pop3_uidl<>'' THEN excluded.pop3_uidl ELSE messages.pop3_uidl END`,
 		m.AccountID, m.Folder, m.UID, m.MessageID, m.Subject, m.From, m.FromName, m.FromEmail, m.To, m.Date.Unix(),
-		m.Snippet, m.BodyText, m.BodyHTML, b2i(m.Seen), b2i(m.Flagged), b2i(m.Deleted), b2i(m.HasAttach), m.Size)
+		m.Snippet, m.BodyText, m.BodyHTML, b2i(m.Seen), b2i(m.Flagged), b2i(m.Deleted), b2i(m.HasAttach), m.Size, m.POP3UIDL)
 	if err != nil {
 		return err
 	}
-	if m.Attachments != nil {
-		var id int64
-		if err := s.db.QueryRow(`SELECT id FROM messages WHERE account_id=? AND folder=? AND uid=?`,
-			m.AccountID, m.Folder, m.UID).Scan(&id); err == nil {
-			m.ID = id
+	var id int64
+	if err := s.db.QueryRow(`SELECT id FROM messages WHERE account_id=? AND folder=? AND uid=?`,
+		m.AccountID, m.Folder, m.UID).Scan(&id); err == nil {
+		m.ID = id
+		if m.Attachments != nil {
 			return s.ReplaceAttachments(id, m.Attachments)
 		}
 	}
 	return nil
+}
+
+// MessageExists reports whether a message row already exists for
+// (account, folder, uid) — used to tell genuinely new mail apart from
+// metadata-repair re-fetches during sync.
+func (s *Store) MessageExists(accountID int64, folder string, uid uint32) bool {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE account_id=? AND folder=? AND uid=?`,
+		accountID, folder, uid).Scan(&n)
+	return err == nil && n > 0
+}
+
+// MessageIDExists reports whether the account already holds a message
+// with this Message-ID header (POP3 dedup when switching protocols).
+func (s *Store) MessageIDExists(accountID int64, messageID string) bool {
+	if messageID == "" {
+		return false
+	}
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE account_id=? AND message_id=?`,
+		accountID, messageID).Scan(&n)
+	return err == nil && n > 0
+}
+
+// NextLocalUID returns the next locally assigned UID for a folder
+// (POP3 mail and local POP3 folder moves have no server UID).
+func (s *Store) NextLocalUID(accountID int64, folder string) uint32 {
+	var maxUID sql.NullInt64
+	s.db.QueryRow(`SELECT MAX(uid) FROM messages WHERE account_id=? AND folder=?`,
+		accountID, folder).Scan(&maxUID)
+	if maxUID.Valid {
+		return uint32(maxUID.Int64) + 1
+	}
+	return 1
+}
+
+// --- POP3 UIDL dedup ---
+
+// POP3SeenUIDLs returns every UIDL already processed for the account
+// (downloaded, history-filtered, or baselined), so sync never
+// re-downloads — even after the local copy is deleted.
+func (s *Store) POP3SeenUIDLs(accountID int64) (map[string]bool, error) {
+	rows, err := s.db.Query(`SELECT uidl FROM pop3_uidls WHERE account_id=?`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var uidl string
+		if err := rows.Scan(&uidl); err != nil {
+			return nil, err
+		}
+		out[uidl] = true
+	}
+	return out, rows.Err()
+}
+
+// RecordPOP3UIDL marks a UIDL as processed.
+func (s *Store) RecordPOP3UIDL(accountID int64, uidl string) error {
+	_, err := s.db.Exec(`INSERT OR IGNORE INTO pop3_uidls(account_id,uidl,first_seen_at) VALUES(?,?,?)`,
+		accountID, uidl, time.Now().Unix())
+	return err
+}
+
+// TouchLastNewMail records when new INBOX mail last arrived.
+func (s *Store) TouchLastNewMail(accountID int64, at time.Time) {
+	s.db.Exec(`UPDATE accounts SET last_new_mail_at=? WHERE id=?`, at.Unix(), accountID)
 }
 
 // ReplaceAttachments stores attachment metadata for a message,
@@ -671,7 +857,7 @@ func (s *Store) ListMessages(o ListOptions) ([]*Message, error) {
 		like := "%" + o.Query + "%"
 		args = append(args, like, like, like)
 	}
-	q := `SELECT m.id,m.account_id,a.email,m.folder,m.uid,m.message_id,m.subject,m.from_addr,m.from_name,m.from_email,m.to_addr,m.date,m.snippet,m.seen,m.flagged,m.has_attach,m.size
+	q := `SELECT m.id,m.account_id,a.email,m.folder,m.uid,m.message_id,m.subject,m.from_addr,m.from_name,m.from_email,m.to_addr,m.date,m.snippet,m.seen,m.flagged,m.has_attach,m.size,m.pop3_uidl
 		FROM messages m JOIN accounts a ON a.id=m.account_id ` + join
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
@@ -688,7 +874,7 @@ func (s *Store) ListMessages(o ListOptions) ([]*Message, error) {
 		var m Message
 		var date int64
 		var seen, flagged, attach int
-		if err := rows.Scan(&m.ID, &m.AccountID, &m.AccountMail, &m.Folder, &m.UID, &m.MessageID, &m.Subject, &m.From, &m.FromName, &m.FromEmail, &m.To, &date, &m.Snippet, &seen, &flagged, &attach, &m.Size); err != nil {
+		if err := rows.Scan(&m.ID, &m.AccountID, &m.AccountMail, &m.Folder, &m.UID, &m.MessageID, &m.Subject, &m.From, &m.FromName, &m.FromEmail, &m.To, &date, &m.Snippet, &seen, &flagged, &attach, &m.Size, &m.POP3UIDL); err != nil {
 			return nil, err
 		}
 		m.Date = time.Unix(date, 0)
@@ -702,9 +888,9 @@ func (s *Store) GetMessage(id int64) (*Message, error) {
 	var m Message
 	var date int64
 	var seen, flagged, deleted, attach int
-	err := s.db.QueryRow(`SELECT m.id,m.account_id,a.email,m.folder,m.uid,m.message_id,m.subject,m.from_addr,m.from_name,m.from_email,m.to_addr,m.date,m.snippet,m.body_text,m.body_html,m.seen,m.flagged,m.deleted,m.has_attach,m.size
+	err := s.db.QueryRow(`SELECT m.id,m.account_id,a.email,m.folder,m.uid,m.message_id,m.subject,m.from_addr,m.from_name,m.from_email,m.to_addr,m.date,m.snippet,m.body_text,m.body_html,m.seen,m.flagged,m.deleted,m.has_attach,m.size,m.pop3_uidl
 		FROM messages m JOIN accounts a ON a.id=m.account_id WHERE m.id=?`, id).
-		Scan(&m.ID, &m.AccountID, &m.AccountMail, &m.Folder, &m.UID, &m.MessageID, &m.Subject, &m.From, &m.FromName, &m.FromEmail, &m.To, &date, &m.Snippet, &m.BodyText, &m.BodyHTML, &seen, &flagged, &deleted, &attach, &m.Size)
+		Scan(&m.ID, &m.AccountID, &m.AccountMail, &m.Folder, &m.UID, &m.MessageID, &m.Subject, &m.From, &m.FromName, &m.FromEmail, &m.To, &date, &m.Snippet, &m.BodyText, &m.BodyHTML, &seen, &flagged, &deleted, &attach, &m.Size, &m.POP3UIDL)
 	if err != nil {
 		return nil, err
 	}

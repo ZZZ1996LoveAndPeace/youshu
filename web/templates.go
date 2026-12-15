@@ -231,6 +231,13 @@ font-size:14px;word-break:break-all}
 .nav .acct:hover{background:var(--hover)}
 .nav .acct.active{background:var(--sel);font-weight:600}
 .nav .dot{width:8px;height:8px;border-radius:50%;flex:none}
+.syncdot{width:8px;height:8px;border-radius:50%;flex:none;background:#b8ad9c}
+.syncdot.idle{background:#16a34a;box-shadow:0 0 0 3px rgba(22,163,74,.18)}
+.syncdot.idle-connecting{background:#d97706}
+.syncdot.idle-backoff{background:#dc2626}
+.syncdot.polling{background:#94a3b8}
+.syncdot.pop3{background:#7c3aed}
+.syncdot.inline{display:inline-block;vertical-align:1px;margin-right:5px}
 .nav .spacer{flex:1}
 /* ---- list pane ---- */
 .listpane{background:var(--panel);border-right:1px solid var(--border);
@@ -376,9 +383,9 @@ border-right:0;border-bottom:1px solid var(--border);padding:10px}
 {{if .DraftCount}}<span class="count">{{.DraftCount}}</span>{{end}}</a>
 <a class="item {{if eq .Page "sent"}}active{{end}}" href="/sent">📤 已发送</a>
 <a class="item {{if and (eq .View "all") (eq .AccountID 0) (ne .Page "settings")}}active{{end}}" href="/">📥 聚合收件箱
-{{if .Counts.Unread}}<span class="count">{{.Counts.Unread}}</span>{{end}}</a>
+<span class="count" data-unread-total{{if not .Counts.Unread}} style="display:none"{{end}}>{{.Counts.Unread}}</span></a>
 <a class="item {{if eq .View "unseen"}}active{{end}}" href="/?view=unseen">● 未读
-{{if .Counts.Unread}}<span class="count">{{.Counts.Unread}}</span>{{end}}</a>
+<span class="count" data-unread-total{{if not .Counts.Unread}} style="display:none"{{end}}>{{.Counts.Unread}}</span></a>
 <a class="item {{if eq .View "flagged"}}active{{end}}" href="/?view=flagged">★ 星标
 {{if .Counts.Flagged}}<span class="count dim">{{.Counts.Flagged}}</span>{{end}}</a>
 <a class="item {{if eq .View "attach"}}active{{end}}" href="/?view=attach">📎 有附件
@@ -387,8 +394,9 @@ border-right:0;border-bottom:1px solid var(--border);padding:10px}
 {{range .Accounts}}
 <a class="acct {{if and (eq .ID $.AccountID) (eq $.Folder "")}}active{{end}}" href="/?account={{.ID}}">
 <span class="dot" style="background:{{avatar .Email}}"></span>{{.Email}}
-{{with index $.AcctUnread .ID}}{{if .}}<span class="count">{{.}}</span>{{end}}{{end}}</a>
-{{with index $.FoldersByAccount .ID}}
+{{$st := index $.SyncStatuses .ID}}<span class="syncdot {{$st.Mode}}" title="{{$st.Label}}{{if $st.Detail}}：{{$st.Detail}}{{end}}"></span>
+<span class="count" data-unread-account="{{.ID}}"{{with index $.AcctUnread .ID}}{{if not .}} style="display:none"{{end}}{{else}} style="display:none"{{end}}>{{index $.AcctUnread .ID}}</span></a>
+{{with index $.NavFoldersByAccount .ID}}
 <div class="folders">
 {{range .}}<a class="{{if and (eq .AccountID $.AccountID) (eq .Name $.Folder)}}active{{end}}"
  href="/?account={{.AccountID}}&folder={{.Name | urlquery}}">
@@ -400,12 +408,30 @@ border-right:0;border-bottom:1px solid var(--border);padding:10px}
 <a class="item {{if eq .Page "settings"}}active{{end}}" href="/settings">⚙ 设置中心</a>
 <a class="item" href="/logout">退出登录</a>
 </nav>
+<script>
+(function(){
+if(!window.EventSource)return;
+var es=new EventSource('/events');
+es.addEventListener('counts',function(e){
+  try{
+    var d=JSON.parse(e.data);
+    document.querySelectorAll('[data-unread-total]').forEach(function(el){
+      el.textContent=d.unread;el.style.display=d.unread?'':'none';});
+    document.querySelectorAll('[data-unread-account]').forEach(function(el){
+      var n=(d.accounts||{})[el.getAttribute('data-unread-account')]||0;
+      el.textContent=n;el.style.display=n?'':'none';});
+    document.title=(d.unread?'('+d.unread+') ':'')+'邮枢 YouShu';
+  }catch(err){}
+});
+})();
+</script>
 {{end}}
 {{define "subnav"}}
 <aside class="subnav">
 <h3>设置中心</h3>
 <a class="item {{if eq .Section "appearance"}}active{{end}}" href="/settings">☀ 外观与阅读</a>
 <a class="item {{if eq .Section "accounts"}}active{{end}}" href="/settings/accounts">✉ 邮箱与签名</a>
+<a class="item {{if eq .Section "notify"}}active{{end}}" href="/settings/notify">🔔 提醒</a>
 <a class="item {{if eq .Section "mcp"}}active{{end}}" href="/settings/mcp">✦ AI / MCP 接入</a>
 <a class="item {{if eq .Section "system"}}active{{end}}" href="/settings/system">ⓘ 系统与诊断</a>
 </aside>
@@ -442,6 +468,7 @@ const pages = `
 <button>搜索</button></form>
 {{if .Error}}<p class="flash err">{{.Error}}</p>{{end}}{{if .OK}}<p class="flash ok">{{.OK}}</p>{{end}}
 {{if .IsTrash}}<p class="muted" style="margin:0 0 8px">回收站里的邮件可「彻底删除」（不可恢复）；普通删除只是移到回收站。</p>{{end}}
+{{if .AccountIsPOP3}}<p class="muted" style="margin:0 0 8px">POP3 账号：已读 / 星标 / 移动 / 删除仅本地生效，不同步服务器。</p>{{end}}
 <div class="filters">
 <a href="{{.BaseURL}}view=all" class="{{if and (eq .View "all") (eq .Folder "")}}active{{end}}">全部</a>
 <a href="{{.BaseURL}}view=unseen" class="{{if eq .View "unseen"}}active{{end}}">未读</a>
@@ -532,7 +559,8 @@ document.getElementById('checkall').addEventListener('change',function(e){
 <span class="avatar" style="background:{{avatar (sender .M.FromName .M.FromEmail .M.From)}}">{{initial (sender .M.FromName .M.FromEmail .M.From)}}</span>
 <div><div><b>{{sender .M.FromName .M.FromEmail .M.From}}</b>
 {{if .M.FromEmail}}<span class="muted">&lt;{{.M.FromEmail}}&gt;</span>{{end}}</div>
-<div class="muted">收件人 {{.M.To}} · {{fulldate .M.Date}} · 账号 {{.M.AccountMail}} · 文件夹 {{.MFolderLabel}}{{if .M.HasAttach}} · 📎 有附件{{end}}</div></div>
+<div class="muted">收件人 {{.M.To}} · {{fulldate .M.Date}} · 账号 {{.M.AccountMail}} · 文件夹 {{.MFolderLabel}}{{if .M.HasAttach}} · 📎 有附件{{end}}</div>
+{{if .MIsPOP3}}<div class="muted">POP3 邮件：已读 / 星标 / 移动 / 删除仅本地，不同步服务器。</div>{{end}}</div>
 </div>
 {{if .M.BodyHTML}}<iframe class="bodyhtml" sandbox="" srcdoc="{{.M.BodyHTML}}"></iframe>
 {{else}}<div class="bodytext">{{.M.BodyText}}</div>{{end}}
@@ -601,8 +629,13 @@ document.getElementById('checkall').addEventListener('change',function(e){
  onsubmit="return confirm('删除该账号及其本地邮件？服务器上的邮件不受影响。')">
 <input type="hidden" name="id" value="{{.ID}}"><button class="danger">删除</button></form>
 </span></div>
-<p class="muted" style="margin:8px 0 0">{{.Email}} · 上次同步：{{if .LastSyncAt}}{{date .LastSyncAt}}{{else}}尚未同步{{end}}
-· {{intervalLabel .SyncIntervalMin}}轮询 · 历史范围 {{historyLabel .HistoryRange}}</p>
+{{$st := index $.SyncStatuses .ID}}
+<p class="muted" style="margin:8px 0 0"><span class="syncdot inline {{$st.Mode}}"></span>{{$st.Label}}{{if $st.Detail}}（{{$st.Detail}}）{{end}}
+· 上次同步：{{if .LastSyncAt}}{{date .LastSyncAt}}{{else}}尚未同步{{end}}
+· {{intervalLabel .SyncIntervalMin}}轮询 · 历史范围 {{historyLabel .HistoryRange}}
+{{if .LastNewMailAt}}· 最近新邮件 {{date .LastNewMailAt}}{{end}}</p>
+{{if eq .Protocol "pop3"}}<p class="muted" style="margin:6px 0 0">POP3 收信：已读 / 星标 / 移动 / 删除仅本地生效，不同步服务器；发信仍走 SMTP。
+服务器原件策略：{{if eq .POP3DeletePolicy "after_download"}}<span class="err">下载后删除服务器原件</span>{{else}}保留（只读安全模式）{{end}}。</p>{{end}}
 {{if .LastError}}<p class="err" style="margin:6px 0 0">⚠ {{.LastError}}</p>{{end}}
 <form method="post" action="/settings/accounts/signature" style="margin-top:14px">
 <input type="hidden" name="id" value="{{.ID}}">
@@ -631,6 +664,7 @@ document.getElementById('checkall').addEventListener('change',function(e){
 <div class="chips" id="providerchips">
 {{range .Providers}}<button type="button" class="chip{{if eq .ID $.Form.Provider}} active{{end}}"
  data-provider="{{.ID}}" data-imap-host="{{.IMAPHost}}" data-imap-port="{{.IMAPPort}}"
+ data-pop3-host="{{.POP3Host}}" data-pop3-port="{{.POP3Port}}"
  data-smtp-host="{{.SMTPHost}}" data-smtp-port="{{.SMTPPort}}" data-hint="{{.AuthHint}}">{{.Name}}</button>{{end}}
 </div>
 <label class="f">邮箱地址</label>
@@ -652,9 +686,9 @@ document.getElementById('checkall').addEventListener('change',function(e){
 <p class="muted">授权码加密存储（AES-256-GCM），不明文落盘。</p>
 <div class="grid2">
 <div><label class="f">收信协议</label>
-<select name="protocol" style="width:100%">
-<option value="imap" selected>IMAP（多端同步文件夹）</option>
-<option value="pop3" disabled>POP3（即将支持）</option>
+<select name="protocol" id="f-protocol" style="width:100%">
+<option value="imap" {{if eq .Form.Protocol "imap"}}selected{{end}}>IMAP（多端同步文件夹 + 实时监听，推荐）</option>
+<option value="pop3" {{if eq .Form.Protocol "pop3"}}selected{{end}}>POP3（仅收件箱，整理仅本地）</option>
 </select></div>
 <div><label class="f">轮询同步间隔</label>
 <select name="sync_interval_min" style="width:100%">
@@ -671,6 +705,22 @@ document.getElementById('checkall').addEventListener('change',function(e){
 <option value="30d" {{if eq .Form.HistoryRange "30d"}}selected{{end}}>最近 30 天</option>
 <option value="new" {{if eq .Form.HistoryRange "new"}}selected{{end}}>仅新邮件</option>
 </select>{{else}}<input type="hidden" name="history_range" value="{{.Form.HistoryRange}}">{{end}}
+<div id="idle-row">
+<div class="checkrow"><label>
+<input type="checkbox" name="idle_enabled" value="1" {{if .Form.IdleEnabled}}checked{{end}}>
+IMAP IDLE 实时监听（新邮件立即同步；服务器不支持时自动回退轮询。关闭后仅按间隔轮询）</label></div>
+</div>
+<div id="pop3-row">
+<div class="hint">POP3 收信说明：只有收件箱，没有服务器文件夹；已读 / 星标 / 移动 / 删除 / 归档<b>仅本地生效</b>，不同步回服务器，
+其他客户端看不到这些整理。发信仍走 SMTP。默认<b>不删除服务器原件</b>（只读安全模式）。</div>
+<label class="f">服务器原件策略</label>
+<select name="pop3_delete_policy" id="f-pop3-delete" style="width:100%">
+<option value="never" {{if eq .Form.POP3DeletePolicy "never"}}selected{{end}}>保留服务器原件（推荐，只读安全）</option>
+<option value="after_download" {{if eq .Form.POP3DeletePolicy "after_download"}}selected{{end}}>下载成功后删除服务器原件（危险）</option>
+</select>
+<p class="err" id="pop3-delete-warn" style="display:none">⚠ 危险：每封邮件下载并存入本地后将从服务器删除，
+网页版和其他客户端将再也看不到；本地数据丢失即永久丢失。仅在你明确需要时开启。</p>
+</div>
 <details class="adv">
 <summary>高级服务器参数</summary>
 <div class="grid2">
@@ -684,6 +734,17 @@ document.getElementById('checkall').addEventListener('change',function(e){
 <option value="ssl" {{if eq .Form.IMAPSecurity "ssl"}}selected{{end}}>SSL/TLS</option>
 <option value="starttls" disabled>STARTTLS（即将支持）</option>
 <option value="none" disabled>无加密（不建议）</option>
+</select></div></div>
+<div><label class="f">收信主机（POP3）</label>
+<input type="text" name="pop3_host" id="f-pop3-host" value="{{.Form.POP3Host}}" style="width:100%"></div>
+<div style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px">
+<div><label class="f">端口</label>
+<input type="number" name="pop3_port" id="f-pop3-port" value="{{.Form.POP3Port}}" style="width:100%"></div>
+<div><label class="f">加密</label>
+<select name="pop3_security" style="width:100%">
+<option value="ssl" {{if eq .Form.POP3Security "ssl"}}selected{{end}}>SSL/TLS（995）</option>
+<option value="starttls" {{if eq .Form.POP3Security "starttls"}}selected{{end}}>STARTTLS</option>
+<option value="none" {{if eq .Form.POP3Security "none"}}selected{{end}}>无加密（不建议）</option>
 </select></div></div>
 <div><label class="f">SMTP 主机（发信）</label>
 <input type="text" name="smtp_host" id="f-smtp-host" value="{{.Form.SMTPHost}}" style="width:100%"></div>
@@ -717,6 +778,8 @@ function apply(chip){
   sel.value=chip.dataset.provider;
   if(chip.dataset.imapHost){document.getElementById('f-imap-host').value=chip.dataset.imapHost;
     document.getElementById('f-imap-port').value=chip.dataset.imapPort;}
+  if(chip.dataset.pop3Host){document.getElementById('f-pop3-host').value=chip.dataset.pop3Host;
+    document.getElementById('f-pop3-port').value=chip.dataset.pop3Port;}
   if(chip.dataset.smtpHost){document.getElementById('f-smtp-host').value=chip.dataset.smtpHost;
     document.getElementById('f-smtp-port').value=chip.dataset.smtpPort;}
   document.getElementById('authhint').textContent='如何获取授权码 / 专用密码：'+chip.dataset.hint;
@@ -733,6 +796,19 @@ document.getElementById('f-email').addEventListener('change',function(e){
     chips.forEach(function(c){if(c.dataset.provider===domainMap[d.toLowerCase()])apply(c)});
   }
 });
+var proto=document.getElementById('f-protocol');
+function syncProtocol(){
+  var pop3=proto.value==='pop3';
+  document.getElementById('idle-row').style.display=pop3?'none':'';
+  document.getElementById('pop3-row').style.display=pop3?'':'none';
+}
+proto.addEventListener('change',syncProtocol);syncProtocol();
+var delSel=document.getElementById('f-pop3-delete');
+function syncDeleteWarn(){
+  document.getElementById('pop3-delete-warn').style.display=
+    delSel.value==='after_download'?'':'none';
+}
+delSel.addEventListener('change',syncDeleteWarn);syncDeleteWarn();
 document.getElementById('diagbtn').addEventListener('click',function(){
   var btn=this,box=document.getElementById('diagresult');
   btn.disabled=true;btn.textContent='诊断中…';
@@ -756,6 +832,66 @@ document.getElementById('diagbtn').addEventListener('click',function(){
 })();
 </script>
 {{template "foot"}}{{end}}
+
+{{define "settings_notify"}}{{template "head" .}}
+<div class="shell settings">
+{{template "nav" .}}{{template "subnav" .}}
+<main class="content"><div class="inner">
+<h2>新邮件提醒</h2>
+{{template "flash" .}}
+<div class="card">
+<h3>Webhook</h3>
+<p class="muted">有新邮件到达收件箱时（IMAP IDLE 实时或轮询同步发现），向你配置的地址
+POST 一条 JSON（含账号、发件人、主题、摘要、时间）。可接自建服务、自动化平台或消息机器人；
+邮枢不绑定任何推送服务与网络拓扑。失败自动重试有限次（1s / 3s / 9s）。
+首次添加账号的历史邮件导入不会触发提醒。</p>
+<form method="post" action="/settings/notify/save">
+<div class="checkrow"><label>
+<input type="checkbox" name="webhook_enabled" value="1" {{if .Notify.Enabled}}checked{{end}}>
+启用 Webhook {{if .Notify.Enabled}}<span class="ok">● 已启用</span>{{else}}<span class="muted">● 未启用</span>{{end}}
+</label></div>
+<label class="f">Webhook URL</label>
+<input type="text" name="webhook_url" value="{{.Notify.URL}}" style="width:100%"
+ placeholder="https://example.com/youshu-hook" autocomplete="off">
+<label class="f">自定义请求头（每行一条「名称: 值」，可选）</label>
+<textarea name="webhook_headers" rows="3" placeholder="Authorization: Bearer …">{{.Notify.Headers}}</textarea>
+<p class="muted">请求头保存在本地数据库中（明文），请只填该 Webhook 需要的凭据。</p>
+<label class="f">基础过滤</label>
+<div class="grid2">
+<div><label class="f">关键词（逗号分隔，任一命中主题/摘要/发件人）</label>
+<input type="text" name="keywords" value="{{.NotifyKeywords}}" style="width:100%"
+ placeholder="例如：验证码, 账单, 会议"></div>
+<div><label class="f">发件人白名单（逗号分隔，地址或域名片段）</label>
+<input type="text" name="senders" value="{{.NotifySenders}}" style="width:100%"
+ placeholder="例如：boss@company.com, bank.com"></div>
+</div>
+<p class="muted">两者都留空 = 所有新邮件都通知；都填写时须同时满足（白名单且含关键词）。</p>
+<p style="display:flex;gap:10px;margin-top:18px;flex-wrap:wrap">
+<button>保存提醒设置</button>
+<button class="plain" formaction="/settings/notify/test">发送测试通知</button>
+<span class="muted" style="align-self:center">测试使用当前表单内容（可先不保存）。</span></p>
+</form>
+{{if .WebhookLastState}}<p class="muted" style="margin-top:14px">最近投递：{{.WebhookLastState}}{{if .WebhookLastAt}} · {{date .WebhookLastAt}}{{end}}</p>{{end}}
+</div>
+<div class="card">
+<h3>Payload 示例</h3>
+<pre class="code">{
+  "event": "new_mail",
+  "account": {"id": 1, "email": "you@qq.com", "protocol": "imap"},
+  "count": 1,
+  "messages": [{
+    "id": 123, "folder": "INBOX",
+    "from": "张三 &lt;zhangsan@example.com&gt;",
+    "from_name": "张三", "from_email": "zhangsan@example.com",
+    "subject": "会议通知", "snippet": "明天下午三点…",
+    "date": "2026-12-15T10:00:00+08:00", "seen": false
+  }],
+  "received_at": "2026-12-15T10:00:05+08:00"
+}</pre>
+<p class="muted">界面内未读徽标通过 SSE 实时刷新，无需配置；手机推送不在本版范围，
+可由 Webhook 接收端自行转发。</p>
+</div>
+</div></main></div>{{template "foot"}}{{end}}
 
 {{define "settings_mcp"}}{{template "head" .}}
 <div class="shell settings">
@@ -839,16 +975,19 @@ document.getElementById('copyjson').addEventListener('click',function(){
 </div>
 <div class="card">
 <h3>各账号同步状态</h3>
-<table><tr><th>账号</th><th>上次同步</th><th>间隔</th><th>状态</th><th></th></tr>
-{{range .Accounts}}<tr>
-<td>{{.Email}}<div class="muted">{{.IMAPHost}}:{{.IMAPPort}}</div></td>
+<table><tr><th>账号</th><th>模式</th><th>上次同步</th><th>最近新邮件</th><th>间隔</th><th>状态</th><th></th></tr>
+{{range .Accounts}}{{$st := index $.SyncStatuses .ID}}<tr>
+<td>{{.Email}}<div class="muted">{{if eq .Protocol "pop3"}}POP3 {{.POP3Host}}:{{.POP3Port}}{{else}}IMAP {{.IMAPHost}}:{{.IMAPPort}}{{end}}</div></td>
+<td><span class="syncdot inline {{$st.Mode}}"></span>{{$st.Label}}
+{{if $st.Detail}}<div class="muted">{{$st.Detail}}</div>{{end}}</td>
 <td class="muted">{{if .LastSyncAt}}{{date .LastSyncAt}}{{else}}尚未同步{{end}}</td>
+<td class="muted">{{if .LastNewMailAt}}{{date .LastNewMailAt}}{{else}}—{{end}}</td>
 <td class="muted">{{intervalLabel .SyncIntervalMin}}</td>
 <td>{{if .LastError}}<span class="err">⚠ {{.LastError}}</span>{{else}}<span class="ok">正常</span>{{end}}</td>
 <td><form class="inline" method="post" action="/settings/accounts/sync">
 <input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="back" value="/settings/system">
 <button class="plain">同步</button></form></td></tr>
-{{else}}<tr><td colspan="5" class="muted">还没有账号。</td></tr>{{end}}
+{{else}}<tr><td colspan="7" class="muted">还没有账号。</td></tr>{{end}}
 </table>
 </div>
 </div></main></div>{{template "foot"}}{{end}}
