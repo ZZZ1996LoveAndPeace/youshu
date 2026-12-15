@@ -13,7 +13,7 @@
 
 ```
 core/       Go 库：账号、IMAP 同步引擎、SQLite 存储、搜索。不感知平台。
-mcp/        MCP 服务层（streamable HTTP，Bearer token 权限：mail:read/organize/send/purge）
+mcp/        MCP 服务层（streamable HTTP，Bearer token 权限：mail:read/organize/send/purge、contacts:read）
 web/        Web 界面（服务端渲染 + 少量 JS）
 server/     常驻服务入口：core+mcp+web 单二进制
 packaging/  各平台打包（fnos/ 飞牛 fpk，后续群晖/威联通/Docker/桌面/手机）
@@ -23,6 +23,25 @@ packaging/  各平台打包（fnos/ 飞牛 fpk，后续群晖/威联通/Docker/�
 当前 monorepo 单 Go module `github.com/youshu/youshu`。
 
 ## 更新日志
+
+### 0.7.0
+- 收信分类规则：设置中心新增「收信分类规则」页。条件（发件人包含/等于、
+  主题包含、正文包含、收件账号、是否有附件；全部满足/任一满足），动作
+  （移动到文件夹、标已读、星标、归档、删除到回收站、跳过提醒）；规则
+  排序、启停、命中计数与最近命中时间、执行失败记录。仅对新到达收件箱的
+  邮件自动执行（入库后、提醒前，跳过提醒可抑制 Webhook），不回溯历史；
+  「对现有邮件执行」为显式手动操作并明示范围（收件箱最近 1000 封）。
+  预置模板一键添加可编辑：验证码邮件、账单与发票、推广邮件
+- 通讯录：联系人姓名/邮箱/备注/分组，手动增删改、搜索与分组筛选；
+  从历史邮件一键提取常用联系人（按往来频次取前 100，排除自己的邮箱，
+  已存在的只更新频次）；CSV 导入/导出（中英文表头均可，坏行跳过并报告）；
+  写信收件人/抄送/密送输入时从通讯录自动补全
+- MCP 新工具：`list_rules`/`create_rule`/`delete_rule`（mail:organize；
+  delete_rule 删除的是规则定义、已分类邮件不受影响，工具说明要求先与
+  用户确认）、`list_contacts`/`search_contacts`（新增独立权限
+  contacts:read，旧 Token 不自动获得，设置页生成 Token 时可勾选）
+- 升级兼容：旧库自动迁移（schema v7 纯增量），账号/邮件/Token/草稿/
+  已发送全部保留
 
 ### 0.6.0
 - IMAP IDLE 实时监听：每账号收件箱长连接（能力探测，无 IDLE 自动回退轮询），
@@ -119,11 +138,14 @@ packaging/  各平台打包（fnos/ 飞牛 fpk，后续群晖/威联通/Docker/�
 - 聚合收件箱、未读筛选、全文搜索（主题/发件人/正文）
 - 标记已读/未读、星标、移动/删除/归档/彻底删除并同步回服务器
 - 文件夹浏览与同步、附件按需下载、批量整理
+- 收信分类规则（新邮件自动分类、模板、手动回溯）与通讯录
+  （历史提取、CSV 导入导出、写信补全）
 - MCP 工具：`list_accounts`、`list_folders`、`list_messages`、
   `search_messages`、`read_message`、`list_attachments`、`mark_read`、
   `mark_unread`、`mark_starred`、`mark_unstarred`、`move_message`、
   `delete_message`、`archive_message`、`purge_message`（mail:purge）、
-  `sync_account`、草稿/发信工具（见更新日志）
+  `sync_account`、草稿/发信工具、规则工具（mail:organize）、
+  通讯录工具（contacts:read）（见更新日志）
 - 授权码 AES-256-GCM 加密存储（主密码派生或本地密钥文件），不明文落盘
 - 界面登录口令；监听地址可配置，默认 `127.0.0.1:18787`
 
@@ -146,7 +168,7 @@ YOUSHU_DATA_DIR=./data ./youshu-server
 | `YOUSHU_LISTEN` | 监听地址（默认 `127.0.0.1:18787`） |
 | `YOUSHU_ADMIN_PASSWORD` / `YOUSHU_ADMIN_PASSWORD_FILE` | 界面口令（不设则首次访问设置） |
 | `YOUSHU_MASTER_PASSWORD` | 用主密码派生授权码加密密钥（不设则用数据目录内 `master.key`） |
-| `YOUSHU_MCP_TOKEN_READ/ORGANIZE/SEND/PURGE` | 预置 MCP token（也可在界面「设置」生成） |
+| `YOUSHU_MCP_TOKEN_READ/ORGANIZE/SEND/PURGE/CONTACTS` | 预置 MCP token（也可在界面「设置」生成） |
 | `YOUSHU_SYNC_INTERVAL_MIN` | 同步间隔分钟（默认 5） |
 
 MCP 客户端配置示例：
@@ -169,7 +191,7 @@ MCP 客户端配置示例：
 
 ## 路线图
 
-- 规则过滤、验证码提取
+- 验证码一键提取、规则条件扩展（正则/发件域名等）
 - 各平台壳层接新邮件事件做原生通知（桌面/手机）
 - 群晖/威联通/Docker/桌面/手机形态打包
 

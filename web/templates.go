@@ -36,7 +36,18 @@ var tmpl = template.Must(template.New("youshu").Funcs(template.FuncMap{
 			return fmt.Sprintf("%d B", n)
 		}
 	},
-	"joinAddrs": func(list []string) string { return strings.Join(list, ", ") },
+	"joinAddrs":   func(list []string) string { return strings.Join(list, ", ") },
+	"ruleSummary": ruleSummary,
+	"condFields": func() []struct{ Value, Label string } {
+		return []struct{ Value, Label string }{
+			{core.CondFromContains, "发件人包含"},
+			{core.CondFromEquals, "发件人等于（完整地址）"},
+			{core.CondSubjectContains, "主题包含"},
+			{core.CondBodyContains, "正文包含"},
+			{core.CondAccountID, "收件账号（填账号 ID）"},
+			{core.CondHasAttachment, "是否有附件（1=有 0=无）"},
+		}
+	},
 }).Parse(layout + pages))
 
 func render(w http.ResponseWriter, name string, data map[string]any) {
@@ -94,6 +105,8 @@ func permLabel(p string) string {
 		return "直接发信（高危）"
 	case core.PermMailPurge:
 		return "彻底删除（高危）"
+	case core.PermContactsRead:
+		return "读通讯录"
 	}
 	return p
 }
@@ -121,6 +134,45 @@ func hasPerm(perms []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// ruleSummary renders a one-line human description of a rule.
+func ruleSummary(r *core.Rule) string {
+	condLabel := map[string]string{
+		core.CondFromContains: "发件人包含", core.CondFromEquals: "发件人等于",
+		core.CondSubjectContains: "主题包含", core.CondBodyContains: "正文包含",
+		core.CondAccountID: "收件账号ID", core.CondHasAttachment: "附件",
+	}
+	var conds []string
+	for _, c := range r.Conditions {
+		v := c.Value
+		if c.Field == core.CondHasAttachment {
+			if v == "1" {
+				v = "有"
+			} else {
+				v = "无"
+			}
+		}
+		conds = append(conds, condLabel[c.Field]+"「"+v+"」")
+	}
+	joiner := " 且 "
+	if r.MatchMode == core.RuleMatchAny {
+		joiner = " 或 "
+	}
+	actLabel := map[string]string{
+		core.ActionMarkRead: "标已读", core.ActionStar: "星标",
+		core.ActionArchive: "归档", core.ActionDelete: "删除到回收站",
+		core.ActionSkipNotify: "跳过提醒",
+	}
+	var acts []string
+	for _, a := range r.Actions {
+		if a.Type == core.ActionMove {
+			acts = append(acts, "移动到「"+a.Folder+"」")
+		} else {
+			acts = append(acts, actLabel[a.Type])
+		}
+	}
+	return strings.Join(conds, joiner) + " → " + strings.Join(acts, "、")
 }
 
 // relTime renders list timestamps like mainstream mail clients.
@@ -351,6 +403,7 @@ box-shadow:var(--shadow);padding:36px 40px;width:340px;max-width:100%}
 .shell.two{grid-template-columns:232px minmax(0,1fr)}
 .composeform input[type=text],.composeform input[type=email]{width:100%}
 .composeform textarea{min-height:320px;line-height:1.65}
+.addrwrap{position:relative}.addrsuggest{position:absolute;left:0;right:0;top:100%;z-index:20;background:var(--panel);border:1px solid var(--border);border-radius:10px;box-shadow:var(--shadow);overflow:hidden;display:none}.addrsuggest div{padding:8px 12px;cursor:pointer}.addrsuggest div:hover{background:var(--hover)}
 .aibadge{background:#7c3aed;color:#fff;font-size:12px;font-weight:600;border-radius:6px;padding:2px 8px}
 .srcbadge{background:var(--chip);color:var(--muted);font-size:12px;border-radius:6px;padding:2px 8px}
 /* ---- responsive ---- */
@@ -431,6 +484,8 @@ es.addEventListener('counts',function(e){
 <h3>设置中心</h3>
 <a class="item {{if eq .Section "appearance"}}active{{end}}" href="/settings">☀ 外观与阅读</a>
 <a class="item {{if eq .Section "accounts"}}active{{end}}" href="/settings/accounts">✉ 邮箱与签名</a>
+<a class="item {{if eq .Section "rules"}}active{{end}}" href="/settings/rules">⚖ 收信分类规则</a>
+<a class="item {{if eq .Section "contacts"}}active{{end}}" href="/settings/contacts">👥 通讯录</a>
 <a class="item {{if eq .Section "notify"}}active{{end}}" href="/settings/notify">🔔 提醒</a>
 <a class="item {{if eq .Section "mcp"}}active{{end}}" href="/settings/mcp">✦ AI / MCP 接入</a>
 <a class="item {{if eq .Section "system"}}active{{end}}" href="/settings/system">ⓘ 系统与诊断</a>
@@ -938,7 +993,7 @@ document.getElementById('copyjson').addEventListener('click',function(){
 <label><input type="checkbox" name="perm_mail_organize" value="1" checked> 整理标记（mail:organize）</label>
 <label><input type="checkbox" name="perm_mail_send" value="1"> 直接发信（高危 mail:send）</label>
 <label><input type="checkbox" name="perm_mail_purge" value="1"> 彻底删除（高危 mail:purge，不可恢复）</label>
-<label class="muted"><input type="checkbox" disabled> 读通讯录（contacts:read，暂未支持）</label>
+<label><input type="checkbox" name="perm_contacts_read" value="1"> 读通讯录（contacts:read）</label>
 </div>
 <button style="width:100%">生成 Token</button>
 </form>
@@ -992,6 +1047,188 @@ document.getElementById('copyjson').addEventListener('click',function(){
 </div>
 </div></main></div>{{template "foot"}}{{end}}
 
+{{define "settings_rules"}}{{template "head" .}}
+<div class="shell settings">
+{{template "nav" .}}{{template "subnav" .}}
+<main class="content"><div class="inner">
+<h2>收信分类规则</h2>
+{{template "flash" .}}
+<p class="muted">规则按顺序对<b>新到达收件箱的邮件</b>自动执行（同步入库后、提醒发出前），
+不会回溯历史邮件；想处理已有邮件，用每条规则的「对现有邮件执行」。
+移动/归档/删除是终局动作：命中后该邮件不再被后面的规则处理。
+执行失败会记录在下方，不影响同步。</p>
+<div class="card">
+<h3>预置模板（一键添加，可再编辑）</h3>
+{{range .Templates}}
+<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid var(--border)">
+<div style="flex:1;min-width:220px"><b>{{.Name}}</b><div class="muted">{{.Desc}}</div></div>
+<form class="inline" method="post" action="/settings/rules/template">
+<input type="hidden" name="key" value="{{.Key}}"><button class="plain">添加</button></form>
+</div>
+{{end}}
+<p style="margin-top:16px"><a href="/settings/rules/edit"><button type="button">＋ 新建规则</button></a></p>
+</div>
+{{range .Rules}}
+<div class="card acctcard">
+<div class="head"><b>{{.Name}}</b>
+{{if .Enabled}}<span class="badge">已启用</span>{{else}}<span class="srcbadge">已停用</span>{{end}}
+<div class="actions">
+<form class="inline" method="post" action="/settings/rules/move"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="dir" value="-1"><button class="plain" title="上移（先执行）">↑</button></form>
+<form class="inline" method="post" action="/settings/rules/move"><input type="hidden" name="id" value="{{.ID}}"><input type="hidden" name="dir" value="1"><button class="plain" title="下移">↓</button></form>
+<form class="inline" method="post" action="/settings/rules/toggle"><input type="hidden" name="id" value="{{.ID}}"><button class="plain">{{if .Enabled}}停用{{else}}启用{{end}}</button></form>
+<a href="/settings/rules/edit?id={{.ID}}"><button type="button" class="plain">编辑</button></a>
+<form class="inline" method="post" action="/settings/rules/apply"
+ onsubmit="return confirm('对现有邮件执行规则「{{.Name}}」？\n范围：收件箱最近 {{$.ManualLimit}} 封（规则限定了账号时只扫该账号）。\n移动/归档/删除会真实同步回服务器，请确认。')">
+<input type="hidden" name="id" value="{{.ID}}"><button class="plain">对现有邮件执行</button></form>
+<form class="inline" method="post" action="/settings/rules/delete"
+ onsubmit="return confirm('删除规则「{{.Name}}」？已分类的邮件不受影响。')">
+<input type="hidden" name="id" value="{{.ID}}"><button class="danger">删除</button></form>
+</div></div>
+<p style="margin:10px 0 4px">{{ruleSummary .}}</p>
+<p class="muted" style="margin:0">命中 {{.HitCount}} 封{{if .LastHitAt}} · 最近命中 {{date .LastHitAt}}{{end}}</p>
+</div>
+{{else}}<div class="card"><p class="muted">暂无规则。可以从上面的模板一键添加，或新建一条。</p></div>{{end}}
+{{if .RuleLogs}}
+<div class="card">
+<h3>最近执行失败</h3>
+<table><tr><th>时间</th><th>规则</th><th>动作</th><th>邮件 ID</th><th>错误</th></tr>
+{{range .RuleLogs}}<tr><td class="muted">{{date .CreatedAt}}</td><td>{{.RuleName}}</td>
+<td>{{.Action}}</td><td class="muted">{{.MessageID}}</td><td class="err">{{.Error}}</td></tr>{{end}}
+</table>
+</div>
+{{end}}
+</div></main></div>{{template "foot"}}{{end}}
+
+{{define "rule_form"}}{{template "head" .}}
+<div class="shell settings">
+{{template "nav" .}}{{template "subnav" .}}
+<main class="content"><div class="inner">
+<h2>{{if .Form.ID}}编辑规则{{else}}新建规则{{end}}</h2>
+{{template "flash" .}}
+<div class="card">
+<form method="post" action="/settings/rules/save" id="ruleform">
+<input type="hidden" name="id" value="{{.Form.ID}}">
+<label class="f">规则名称</label>
+<input type="text" name="name" value="{{.Form.Name}}" style="width:100%" required placeholder="例如：推广邮件自动已读">
+<div class="checkrow"><label><input type="checkbox" name="enabled" value="1" {{if .Form.Enabled}}checked{{end}}> 启用</label></div>
+<label class="f">条件组合</label>
+<div class="radiorow">
+<label><input type="radio" name="match_mode" value="all" {{if ne .Form.MatchMode "any"}}checked{{end}}> 全部满足（AND）</label>
+<label><input type="radio" name="match_mode" value="any" {{if eq .Form.MatchMode "any"}}checked{{end}}> 任一满足（OR）</label>
+</div>
+<label class="f">条件（匹配不区分大小写；收件账号填账号 ID 见下方列表，附件填 1=有 / 0=无）</label>
+<div id="conds">
+{{range .Form.Conditions}}
+<div class="condrow" style="display:flex;gap:8px;margin-bottom:8px">
+<select name="cond_field" style="flex:0 0 220px">
+{{$cur := .Field}}{{range condFields}}<option value="{{.Value}}" {{if eq .Value $cur}}selected{{end}}>{{.Label}}</option>{{end}}
+</select>
+<input type="text" name="cond_value" value="{{.Value}}" style="flex:1" placeholder="值">
+<button type="button" class="plain cond-del">✕</button>
+</div>
+{{end}}
+</div>
+<button type="button" class="plain" id="cond-add">＋ 添加条件</button>
+<p class="muted">账号 ID：{{range .Accounts}}{{.ID}}={{.Email}}　{{else}}（暂无账号）{{end}}</p>
+<label class="f">动作</label>
+<div class="checkrow">
+<label><input type="checkbox" name="act_mark_read" value="1" {{if .Form.MarkRead}}checked{{end}}> 标已读</label>
+<label><input type="checkbox" name="act_star" value="1" {{if .Form.Star}}checked{{end}}> 星标</label>
+<label><input type="checkbox" name="act_skip_notify" value="1" {{if .Form.SkipNotify}}checked{{end}}> 跳过提醒（不发 Webhook/徽标事件）</label>
+</div>
+<div class="radiorow">
+<label><input type="radio" name="terminal" value="" {{if eq .Form.Terminal ""}}checked{{end}}> 不移动</label>
+<label><input type="radio" name="terminal" value="move" {{if eq .Form.Terminal "move"}}checked{{end}}> 移动到文件夹</label>
+<label><input type="radio" name="terminal" value="archive" {{if eq .Form.Terminal "archive"}}checked{{end}}> 归档</label>
+<label><input type="radio" name="terminal" value="delete" {{if eq .Form.Terminal "delete"}}checked{{end}}> 删除到回收站</label>
+</div>
+<label class="f">移动目标文件夹（选「移动」时填：文件夹名，或 archive/trash/junk 等关键词；POP3 账号仅本地移动）</label>
+<input type="text" name="move_folder" value="{{.Form.MoveFolder}}" style="width:100%" placeholder="例如：账单 或 archive">
+<p style="display:flex;gap:10px;margin-top:20px">
+<button>保存规则</button>
+<a href="/settings/rules"><button type="button" class="plain">返回</button></a>
+</p>
+</form>
+</div>
+</div></main></div>
+<script>
+(function(){
+var box=document.getElementById('conds');
+document.getElementById('cond-add').addEventListener('click',function(){
+  var row=box.querySelector('.condrow').cloneNode(true);
+  row.querySelector('input').value='';
+  box.appendChild(row);
+});
+box.addEventListener('click',function(ev){
+  if(ev.target.classList.contains('cond-del')&&box.children.length>1){
+    ev.target.parentElement.remove();
+  }
+});
+})();
+</script>
+{{template "foot"}}{{end}}
+
+{{define "settings_contacts"}}{{template "head" .}}
+<div class="shell settings">
+{{template "nav" .}}{{template "subnav" .}}
+<main class="content"><div class="inner">
+<h2>通讯录</h2>
+{{template "flash" .}}
+<div class="card">
+<h3>{{if .Form.ID}}编辑联系人{{else}}添加联系人{{end}}</h3>
+<form method="post" action="/settings/contacts/save">
+<input type="hidden" name="id" value="{{.Form.ID}}">
+<div class="grid2">
+<div><label class="f">姓名</label><input type="text" name="name" value="{{.Form.Name}}" style="width:100%"></div>
+<div><label class="f">邮箱</label><input type="email" name="email" value="{{.Form.Email}}" style="width:100%" required></div>
+<div><label class="f">分组</label><input type="text" name="group" value="{{.Form.Group}}" style="width:100%" placeholder="例如：同事 / 家人" list="contact-groups">
+<datalist id="contact-groups">{{range .Groups}}<option value="{{.}}">{{end}}</datalist></div>
+<div><label class="f">备注</label><input type="text" name="note" value="{{.Form.Note}}" style="width:100%"></div>
+</div>
+<p style="display:flex;gap:10px;margin-top:16px">
+<button>保存联系人</button>
+{{if .Form.ID}}<a href="/settings/contacts"><button type="button" class="plain">取消编辑</button></a>{{end}}
+</p>
+</form>
+</div>
+<div class="card">
+<h3>从历史邮件提取 / CSV 导入导出</h3>
+<p class="muted">提取会扫描全部历史邮件的发件人/收件人，按往来频次取前 100 位加入通讯录
+（自己的邮箱自动排除；已存在的只更新频次，不覆盖备注/分组）。
+CSV 格式：表头 name,email,note,group（中文表头 姓名/邮箱/备注/分组 也可以），
+导入时已存在的邮箱按文件内容更新。</p>
+<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+<form class="inline" method="post" action="/settings/contacts/extract"><button class="plain">从历史邮件一键提取</button></form>
+<a href="/settings/contacts/export"><button type="button" class="plain">导出 CSV</button></a>
+<form class="inline" method="post" action="/settings/contacts/import" enctype="multipart/form-data" style="display:flex;gap:8px;align-items:center">
+<input type="file" name="csv" accept=".csv,text/csv" required><button class="plain">导入 CSV</button></form>
+</div>
+</div>
+<div class="card">
+<form method="get" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+<input type="search" name="q" value="{{.Query}}" placeholder="搜索姓名 / 邮箱 / 备注 / 分组" style="flex:1;min-width:200px">
+<select name="group"><option value="">全部分组</option>
+{{range .Groups}}<option value="{{.}}" {{if eq . $.Group}}selected{{end}}>{{.}}</option>{{end}}</select>
+<button>搜索</button>
+</form>
+<table><tr><th>联系人</th><th>分组</th><th>备注</th><th>往来</th><th>来源</th><th></th></tr>
+{{range .Contacts}}<tr>
+<td><b>{{.Name}}</b><div class="muted">{{.Email}}</div></td>
+<td>{{if .Group}}<span class="badge">{{.Group}}</span>{{end}}</td>
+<td class="muted">{{.Note}}</td>
+<td class="muted">{{if .Frequency}}{{.Frequency}} 次{{if .LastContactAt}}<div>最近 {{date .LastContactAt}}</div>{{end}}{{else}}—{{end}}</td>
+<td class="muted">{{if eq .Source "extracted"}}历史提取{{else if eq .Source "imported"}}CSV 导入{{else}}手动{{end}}</td>
+<td style="white-space:nowrap">
+<a href="/settings/contacts?edit={{.ID}}"><button type="button" class="plain">编辑</button></a>
+<form class="inline" method="post" action="/settings/contacts/delete"
+ onsubmit="return confirm('删除联系人 {{.Name}} <{{.Email}}>？')">
+<input type="hidden" name="id" value="{{.ID}}"><button class="danger">删除</button></form>
+</td></tr>
+{{else}}<tr><td colspan="6" class="muted">暂无联系人。可以手动添加，或从历史邮件一键提取。</td></tr>{{end}}
+</table>
+</div>
+</div></main></div>{{template "foot"}}{{end}}
+
 {{define "compose"}}{{template "head" .}}
 <div class="shell two">
 {{template "nav" .}}
@@ -1010,12 +1247,12 @@ document.getElementById('copyjson').addEventListener('click',function(){
 {{range .Accounts}}<option value="{{.ID}}" {{if eq .ID $.Form.AccountID}}selected{{end}}>{{.Email}}{{if .DisplayName}}（{{.DisplayName}}）{{end}}</option>{{end}}
 </select>
 <label class="f">收件人</label>
-<input type="text" name="to" value="{{.Form.To}}" placeholder="多个地址用逗号分隔" autocomplete="off">
+<div class="addrwrap"><input type="text" name="to" class="addrinput" value="{{.Form.To}}" placeholder="多个地址用逗号分隔，输入姓名/邮箱从通讯录补全" autocomplete="off"><div class="addrsuggest"></div></div>
 <div class="grid2">
 <div><label class="f">抄送</label>
-<input type="text" name="cc" value="{{.Form.Cc}}" placeholder="可选" autocomplete="off"></div>
+<div class="addrwrap"><input type="text" name="cc" class="addrinput" value="{{.Form.Cc}}" placeholder="可选" autocomplete="off"><div class="addrsuggest"></div></div></div>
 <div><label class="f">密送</label>
-<input type="text" name="bcc" value="{{.Form.Bcc}}" placeholder="可选（已带账号默认密送）" autocomplete="off"></div>
+<div class="addrwrap"><input type="text" name="bcc" class="addrinput" value="{{.Form.Bcc}}" placeholder="可选（已带账号默认密送）" autocomplete="off"><div class="addrsuggest"></div></div></div>
 </div>
 <label class="f">主题</label>
 <input type="text" name="subject" value="{{.Form.Subject}}" placeholder="主题">
@@ -1049,6 +1286,38 @@ setInterval(function(){
     else{state.textContent='自动保存失败：'+d.error;}
   }).catch(function(){state.textContent='自动保存失败（网络）';});
 },15000);
+// 通讯录补全：对逗号分隔的最后一段做建议，点击替换该段。
+document.querySelectorAll('.addrinput').forEach(function(input){
+  var box=input.parentElement.querySelector('.addrsuggest'),timer=null;
+  function hide(){box.style.display='none';box.innerHTML=''}
+  input.addEventListener('input',function(){
+    clearTimeout(timer);
+    var seg=input.value.split(/[,;，；]/).pop().trim();
+    if(seg.length<1){hide();return}
+    timer=setTimeout(function(){
+      fetch('/contacts/suggest?q='+encodeURIComponent(seg)).then(function(r){return r.json()})
+      .then(function(d){
+        if(!d.contacts||!d.contacts.length){hide();return}
+        box.innerHTML='';
+        d.contacts.forEach(function(c){
+          var item=document.createElement('div');
+          item.textContent=(c.name&&c.name!==c.email?c.name+' <'+c.email+'>':c.email);
+          item.addEventListener('mousedown',function(ev){
+            ev.preventDefault();
+            var parts=input.value.split(/[,;，；]/);
+            parts[parts.length-1]=' '+(c.name&&c.name!==c.email?c.name+' <'+c.email+'>':c.email);
+            input.value=parts.join(',').replace(/^\s+/,'')+', ';
+            hide();input.focus();
+            form.dispatchEvent(new Event('input'));
+          });
+          box.appendChild(item);
+        });
+        box.style.display='block';
+      }).catch(hide);
+    },180);
+  });
+  input.addEventListener('blur',function(){setTimeout(hide,150)});
+});
 })();
 </script>
 {{template "foot"}}{{end}}

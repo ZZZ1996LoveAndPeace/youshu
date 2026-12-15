@@ -1,5 +1,5 @@
 appname               = youshu
-version               = 0.6.0
+version               = 0.7.0
 display_name          = 邮枢
 desc                  = 人机共用的聚合邮箱：多账号 IMAP（IDLE 实时）/POP3 同步、全文搜索、新邮件 Webhook 提醒，并提供 MCP 接口供 AI 助手筛选、标记与代发邮件。
 platform              = x86
@@ -12,4 +12,4 @@ desktop_applaunchname = youshu.Application
 ctl_stop              = true
 service_port          = 18787
 checkport             = true
-changelog             = 0.6.0：实时与协议补齐——IMAP IDLE 实时监听（能力探测回退轮询、退避重连、账号可开关）；POP3 收信（UIDL 去重、历史范围、默认只读不删原件、整理仅本地）；新邮件 Webhook 提醒（自定义头/过滤/重试/测试）与界面未读徽标 SSE 实时刷新；左导航与诊断显示同步状态。升级数据保留（schema v6 纯增量迁移）。
+changelog             = 0.7.0：规则与通讯录——收信分类规则（发件人/主题/正文/账号/附件条件，移动/标已读/星标/归档/删除/跳过提醒动作，排序启停命中统计，预置模板，仅新邮件自动执行、手动回溯明示范围）；通讯录（增删改/分组/历史邮件按频次一键提取/CSV 导入导出/写信补全）；MCP 规则工具（mail:organize）与通讯录工具（新增 contacts:read，旧 Token 不自动获得）。升级数据保留（schema v7 纯增量迁移）。

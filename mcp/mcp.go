@@ -6,6 +6,8 @@
 //	mail:send     – send_mail/send_draft direct sending, high risk
 //	mail:purge    – purge_message permanent expunge, irreversible;
 //	                deliberately not implied by mail:send
+//	contacts:read – list/search the address book; never implied by
+//	                mail permissions or legacy scopes
 //
 // AI sending defaults to draft-then-human-approval: create_draft only
 // needs mail:organize and lands in the UI draft box; direct sending
@@ -55,6 +57,9 @@ func (h *Handler) authPermissions(r *http.Request) (map[string]bool, bool) {
 		if v := os.Getenv(env); v != "" && v == token {
 			return permSet(core.ScopePermissions(scope)), true
 		}
+	}
+	if v := os.Getenv("YOUSHU_MCP_TOKEN_CONTACTS"); v != "" && v == token {
+		return permSet([]string{core.PermContactsRead}), true
 	}
 	perms, ok := h.svc.Store.MCPTokenPermissions(HashToken(token))
 	if !ok {
@@ -120,7 +125,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"protocolVersion": "2025-03-26",
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": false}},
 			"serverInfo":      map[string]any{"name": "youshu", "version": core.Version},
-			"instructions":    "YouShu aggregated mailbox. Tools enforce token permissions (mail:read / mail:organize / mail:send / mail:purge). Delete moves to trash; purge is permanent and needs mail:purge. IMAP accounts sync in real time via IDLE when enabled; POP3 accounts have local-only read/star/move/delete state (no server sync) — results note this.",
+			"instructions":    "YouShu aggregated mailbox. Tools enforce token permissions (mail:read / mail:organize / mail:send / mail:purge / contacts:read). Rules auto-classify new INBOX mail; delete_rule permanently removes a rule definition (already-classified mail is unaffected) — confirm with the user before calling it. Delete moves to trash; purge is permanent and needs mail:purge. IMAP accounts sync in real time via IDLE when enabled; POP3 accounts have local-only read/star/move/delete state (no server sync) — results note this.",
 		})
 	case "notifications/initialized", "notifications/cancelled":
 		w.WriteHeader(http.StatusAccepted)
@@ -229,6 +234,25 @@ var tools = []toolDef{
 		"body":        prop("string", "plain-text body"),
 		"in_reply_to": prop("string", "Message-ID being replied to, if any"),
 	}, "account_id", "to", "subject", "body"), core.PermMailSend},
+	{"list_rules", "List inbox classification rules in execution order (conditions, actions, hit counts). Rules run automatically on new INBOX mail only.", schema(map[string]any{}), core.PermMailOrganize},
+	{"create_rule", "Create an inbox classification rule for NEW mail (no retroactive run). conditions: [{field,value}] with field in from_contains/from_equals/subject_contains/body_contains/account_id/has_attachment (value '1'/'0'); match_mode all|any. actions: [{type,folder?}] with type in move(folder required)/mark_read/star/archive/delete/skip_notify; at most one of move/archive/delete.", schema(map[string]any{
+		"name":       prop("string", "rule name"),
+		"enabled":    prop("boolean", "enabled (default true)"),
+		"match_mode": prop("string", "all (default) or any"),
+		"conditions": map[string]any{"type": "array", "description": "condition list", "items": map[string]any{"type": "object", "properties": map[string]any{"field": prop("string", "condition field"), "value": prop("string", "condition value")}, "required": []string{"field", "value"}}},
+		"actions":    map[string]any{"type": "array", "description": "action list", "items": map[string]any{"type": "object", "properties": map[string]any{"type": prop("string", "action type"), "folder": prop("string", "move destination folder/keyword")}, "required": []string{"type"}}},
+	}, "name", "conditions", "actions"), core.PermMailOrganize},
+	{"delete_rule", "Permanently delete a classification rule definition. This does NOT undo mail already classified by it, and the rule cannot be recovered. Confirm with the user before calling; prefer asking them to disable it in settings if unsure.", schema(map[string]any{
+		"rule_id": prop("integer", "rule id from list_rules"),
+	}, "rule_id"), core.PermMailOrganize},
+	{"list_contacts", "List address-book contacts (name, email, note, group, correspondence frequency). Requires contacts:read.", schema(map[string]any{
+		"group": prop("string", "only this group"),
+		"limit": prop("integer", "max contacts (default 100)"),
+	}), core.PermContactsRead},
+	{"search_contacts", "Search the address book by name/email/note/group substring. Requires contacts:read.", schema(map[string]any{
+		"query": prop("string", "search keywords"),
+		"limit": prop("integer", "max contacts (default 20)"),
+	}, "query"), core.PermContactsRead},
 	{"list_sent", "List sent-mail audit records (source, recipients, time, Sent-folder sync status).", schema(map[string]any{
 		"limit": prop("integer", "max records (default 100)"),
 	}), core.PermMailRead},
@@ -510,6 +534,67 @@ func (h *Handler) callTool(w http.ResponseWriter, req rpcRequest, perms map[stri
 			sent = []*core.SentMail{}
 		}
 		toolResult(w, req.ID, map[string]any{"sent": sent}, false)
+	case "list_rules":
+		rules, err := h.svc.Store.ListRules()
+		if err != nil {
+			fail(err)
+			return
+		}
+		if rules == nil {
+			rules = []*core.Rule{}
+		}
+		toolResult(w, req.ID, map[string]any{"rules": rules}, false)
+	case "create_rule":
+		rule := &core.Rule{Name: strArg("name"), Enabled: true, MatchMode: strArg("match_mode")}
+		if v, ok := args["enabled"].(bool); ok {
+			rule.Enabled = v
+		}
+		if raw, err := json.Marshal(args["conditions"]); err == nil {
+			json.Unmarshal(raw, &rule.Conditions)
+		}
+		if raw, err := json.Marshal(args["actions"]); err == nil {
+			json.Unmarshal(raw, &rule.Actions)
+		}
+		saved, err := h.svc.Store.SaveRule(rule)
+		if err != nil {
+			fail(err)
+			return
+		}
+		toolResult(w, req.ID, map[string]any{"ok": true, "rule": saved,
+			"note": "applies to new INBOX mail only; existing mail is untouched"}, false)
+	case "delete_rule":
+		if err := h.svc.Store.DeleteRule(intArg("rule_id")); err != nil {
+			fail(err)
+			return
+		}
+		toolResult(w, req.ID, map[string]any{"ok": true,
+			"note": "rule definition deleted; already-classified mail is unaffected"}, false)
+	case "list_contacts", "search_contacts":
+		limit := int(intArg("limit"))
+		var contacts []*core.Contact
+		var err error
+		if def.Name == "list_contacts" {
+			contacts, err = h.svc.Store.ListContacts("", strArg("group"))
+			if err == nil && limit > 0 && len(contacts) > limit {
+				contacts = contacts[:limit]
+			}
+			if err == nil && limit <= 0 && len(contacts) > 100 {
+				contacts = contacts[:100]
+			}
+		} else {
+			if limit <= 0 {
+				limit = 20
+			}
+			contacts, err = h.svc.Store.SearchContacts(strArg("query"), limit)
+		}
+		if err != nil {
+			fail(err)
+			return
+		}
+		if contacts == nil {
+			contacts = []*core.Contact{}
+		}
+		toolResult(w, req.ID, map[string]any{"contacts": contacts}, false)
 	}
 }
 

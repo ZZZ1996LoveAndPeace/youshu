@@ -301,7 +301,10 @@ func (s *Service) syncAccountIMAPWithClient(c *IMAPClient, acct *Account, initia
 			continue
 		}
 		if f.Name == "INBOX" && !initial {
-			s.emitNewMail(acct, newMsgs)
+			// Rules run on new INBOX mail before notification so
+			// skip_notify can suppress the event; history imports
+			// (initial) never run rules.
+			s.emitNewMail(acct, s.ApplyRulesToNewMail(acct, newMsgs))
 		}
 	}
 	return firstErr
@@ -340,7 +343,7 @@ func (s *Service) syncInboxOnClient(c *IMAPClient, acct *Account) error {
 			var newMsgs []*Message
 			newMsgs, err = s.syncFolder(c, fresh, f)
 			if err == nil && fresh.LastSyncAt != nil {
-				s.emitNewMail(fresh, newMsgs)
+				s.emitNewMail(fresh, s.ApplyRulesToNewMail(fresh, newMsgs))
 			}
 			if err != nil {
 				lastUID, validity, _ := s.Store.AccountSyncState(acct.ID)

@@ -325,7 +325,7 @@ func (h *Handler) createToken(w http.ResponseWriter, r *http.Request) {
 		name = "mcp"
 	}
 	var perms []string
-	for _, p := range []string{core.PermMailRead, core.PermMailOrganize, core.PermMailSend, core.PermMailPurge} {
+	for _, p := range []string{core.PermMailRead, core.PermMailOrganize, core.PermMailSend, core.PermMailPurge, core.PermContactsRead} {
 		if r.FormValue("perm_"+strings.ReplaceAll(p, ":", "_")) == "1" {
 			perms = append(perms, p)
 		}

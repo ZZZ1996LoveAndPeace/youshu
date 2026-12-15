@@ -140,7 +140,7 @@ func (s *Service) finishPOP3Sync(acct *Account, newMsgs []*Message, initial bool
 		return err
 	}
 	if !initial {
-		s.emitNewMail(acct, newMsgs)
+		s.emitNewMail(acct, s.ApplyRulesToNewMail(acct, newMsgs))
 	}
 	return nil
 }

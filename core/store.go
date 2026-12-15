@@ -103,7 +103,10 @@ func (s *Store) migrate() error {
 	if err := s.migrateV5(); err != nil {
 		return err
 	}
-	return s.migrateV6()
+	if err := s.migrateV6(); err != nil {
+		return err
+	}
+	return s.migrateV7()
 }
 
 // migrateV6 (v0.6.0): real-time + protocol completion — per-account
@@ -1009,6 +1012,10 @@ const (
 	PermMailOrganize = "mail:organize"
 	PermMailSend     = "mail:send"
 	PermMailPurge    = "mail:purge"
+	// PermContactsRead gates MCP address-book reads. Like mail:purge
+	// it is never implied by mail permissions or legacy scopes, so
+	// existing tokens do not gain it silently on upgrade.
+	PermContactsRead = "contacts:read"
 )
 
 // ScopePermissions maps a legacy scope to its permission set.
@@ -1123,4 +1130,54 @@ func (s *Store) ListMCPTokens() ([]MCPTokenInfo, error) {
 func (s *Store) DeleteMCPToken(id int64) error {
 	_, err := s.db.Exec(`DELETE FROM mcp_tokens WHERE id=?`, id)
 	return err
+}
+
+// migrateV7 (v0.7.0): inbox classification rules (+ failure log) and
+// the address book. Purely additive; existing accounts, messages,
+// tokens (which do NOT gain contacts:read), drafts and sent records
+// are untouched.
+func (s *Store) migrateV7() error {
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS rules(
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT NOT NULL,
+			enabled INTEGER NOT NULL DEFAULT 1,
+			sort_order INTEGER NOT NULL DEFAULT 0,
+			match_mode TEXT NOT NULL DEFAULT 'all',
+			conditions TEXT NOT NULL DEFAULT '[]',
+			actions TEXT NOT NULL DEFAULT '[]',
+			hit_count INTEGER NOT NULL DEFAULT 0,
+			last_hit_at INTEGER,
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS rule_logs(
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			rule_id INTEGER NOT NULL,
+			message_id INTEGER NOT NULL DEFAULT 0,
+			account_id INTEGER NOT NULL DEFAULT 0,
+			action TEXT NOT NULL DEFAULT '',
+			error TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS contacts(
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT NOT NULL DEFAULT '',
+			email TEXT NOT NULL UNIQUE,
+			note TEXT NOT NULL DEFAULT '',
+			group_name TEXT NOT NULL DEFAULT '',
+			source TEXT NOT NULL DEFAULT 'manual',
+			frequency INTEGER NOT NULL DEFAULT 0,
+			last_contact_at INTEGER,
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL)`,
+		`CREATE INDEX IF NOT EXISTS idx_contacts_group ON contacts(group_name)`,
+	}
+	for _, q := range stmts {
+		if _, err := s.db.Exec(q); err != nil {
+			return fmt.Errorf("migrate v7: %w", err)
+		}
+	}
+	if v, ok := s.GetSetting("schema_version"); ok && v >= "7" {
+		return nil
+	}
+	return s.SetSetting("schema_version", "7")
 }

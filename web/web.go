@@ -101,6 +101,22 @@ func (h *Handler) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/settings/notify", h.guard(h.settingsNotify))
 	mux.HandleFunc("/settings/notify/save", h.guard(h.saveNotify))
 	mux.HandleFunc("/settings/notify/test", h.guard(h.testNotify))
+	// Rules + address book.
+	mux.HandleFunc("/settings/rules", h.guard(h.settingsRules))
+	mux.HandleFunc("/settings/rules/edit", h.guard(h.ruleFormPage))
+	mux.HandleFunc("/settings/rules/save", h.guard(h.saveRule))
+	mux.HandleFunc("/settings/rules/delete", h.guard(h.deleteRule))
+	mux.HandleFunc("/settings/rules/toggle", h.guard(h.toggleRule))
+	mux.HandleFunc("/settings/rules/move", h.guard(h.moveRule))
+	mux.HandleFunc("/settings/rules/template", h.guard(h.addRuleTemplate))
+	mux.HandleFunc("/settings/rules/apply", h.guard(h.applyRuleExisting))
+	mux.HandleFunc("/settings/contacts", h.guard(h.settingsContacts))
+	mux.HandleFunc("/settings/contacts/save", h.guard(h.saveContact))
+	mux.HandleFunc("/settings/contacts/delete", h.guard(h.deleteContact))
+	mux.HandleFunc("/settings/contacts/extract", h.guard(h.extractContacts))
+	mux.HandleFunc("/settings/contacts/import", h.guard(h.importContacts))
+	mux.HandleFunc("/settings/contacts/export", h.guard(h.exportContacts))
+	mux.HandleFunc("/contacts/suggest", h.guard(h.suggestContacts))
 	// Live unread-badge refresh (SSE fed by core new-mail events).
 	mux.HandleFunc("/events", h.guard(h.events))
 	// Legacy paths (v0.2 bookmarks).

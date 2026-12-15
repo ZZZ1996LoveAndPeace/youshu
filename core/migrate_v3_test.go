@@ -77,7 +77,7 @@ func TestMigrateV2ToV3(t *testing.T) {
 	if msgs, _ := store.ListMessages(ListOptions{}); len(msgs) != 1 {
 		t.Errorf("messages after migrate: %d", len(msgs))
 	}
-	if v := store.GetSettingDefault("schema_version", ""); v != "6" {
+	if v := store.GetSettingDefault("schema_version", ""); v != "7" {
 		t.Errorf("schema_version=%q", v)
 	}
 
