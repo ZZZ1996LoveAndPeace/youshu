@@ -8,9 +8,14 @@ SERVER_BIN="${TRIM_APPDEST}/server/youshu-server"
 
 # 服务端环境变量：
 # - YOUSHU_DATA_DIR：本地数据（SQLite/索引/配置）目录
-# - YOUSHU_LISTEN：飞牛桌面入口直连端口，靠应用登录口令保护
+# - YOUSHU_SOCKET / YOUSHU_GATEWAY_PREFIX：飞牛统一网关入口（桌面窗口内
+#   iframe 打开，飞牛校验登录态后经 Unix Socket 转发 /app/youshu）
+# - YOUSHU_LISTEN：直连端口（局域网直连 + MCP 客户端用，不走飞牛登录态），
+#   靠应用登录口令 / MCP Token 保护
 # - YOUSHU_ADMIN_PASSWORD_FILE：安装向导设置的界面登录口令文件
 export YOUSHU_DATA_DIR="${TRIM_PKGVAR}"
+export YOUSHU_SOCKET="${TRIM_APPDEST}/youshu.sock"
+export YOUSHU_GATEWAY_PREFIX="/app/youshu"
 export YOUSHU_LISTEN="0.0.0.0:18787"
 export YOUSHU_ADMIN_PASSWORD_FILE="${TRIM_PKGVAR}/admin_password"
 

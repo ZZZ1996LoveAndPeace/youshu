@@ -14,7 +14,7 @@ packaging/fnos/
 ├── ICON_256.PNG           # 256x256 应用图标
 ├── app/                   # 安装后对应 target/（TRIM_APPDEST）
 │   ├── ui/
-│   │   ├── config         # 飞牛桌面入口：http://<NAS>:18787/（type=url）
+│   │   ├── config         # 飞牛桌面入口：统一网关 /app/youshu（type=iframe，窗口内打开）
 │   │   └── images/
 │   │       ├── icon_64.png
 │   │       └── icon_256.png
@@ -39,10 +39,15 @@ packaging/fnos/
 
 ## 运行约定
 
-- 服务监听 `0.0.0.0:18787`，飞牛桌面入口直连该端口，靠应用登录口令保护；
-  请勿把 18787 直接暴露到公网（远程访问请走 VPN/反向代理 + TLS）。
+- 飞牛桌面入口走统一网关：`type=iframe` + `gatewayPrefix=/app/youshu` +
+  `gatewaySocket=youshu.sock`，在飞牛窗口内打开，飞牛校验登录态后经
+  `${TRIM_APPDEST}/youshu.sock` 转发；应用自身登录口令仍需输入。
+- 同时保留直连端口 `0.0.0.0:18787`（局域网直连 + MCP 客户端，
+  靠应用登录口令 / MCP Token 保护）；请勿把 18787 直接暴露到公网
+  （远程访问请走 VPN/反向代理 + TLS）。
 - `cmd/main` 启动 `app/server/youshu-server` 时设置环境变量：
   - `YOUSHU_DATA_DIR=${TRIM_PKGVAR}` — 本地数据目录（SQLite/索引/配置）
+  - `YOUSHU_SOCKET=${TRIM_APPDEST}/youshu.sock`、`YOUSHU_GATEWAY_PREFIX=/app/youshu`
   - `YOUSHU_LISTEN=0.0.0.0:18787`
   - `YOUSHU_ADMIN_PASSWORD_FILE=${TRIM_PKGVAR}/admin_password` — 界面登录口令文件
 - 日志写 `${TRIM_PKGVAR}/info.log`，pid 文件 `${TRIM_PKGVAR}/app.pid`。

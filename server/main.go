@@ -4,7 +4,11 @@
 // Environment:
 //
 //	YOUSHU_DATA_DIR            data directory (default ./data)
-//	YOUSHU_LISTEN              listen address (default 127.0.0.1:18787)
+//	YOUSHU_LISTEN              TCP listen address (default 127.0.0.1:18787,
+//	                           "off" disables the TCP listener)
+//	YOUSHU_SOCKET              Unix socket path for the fnOS unified
+//	                           gateway (optional; can coexist with TCP)
+//	YOUSHU_GATEWAY_PREFIX      gateway path prefix (default /app/youshu)
 //	YOUSHU_ADMIN_PASSWORD      UI password (or YOUSHU_ADMIN_PASSWORD_FILE,
 //	                           or first-run setup page)
 //	YOUSHU_MASTER_PASSWORD     derive auth-code encryption key from password
@@ -15,10 +19,12 @@ package main
 import (
 	"context"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/youshu/youshu/core"
@@ -66,8 +72,51 @@ func main() {
 		w.Write([]byte("ok"))
 	})
 
-	listen := envOr("YOUSHU_LISTEN", "127.0.0.1:18787")
-	log.Printf("youshu listening on http://%s data=%s", listen, abs)
-	srv := &http.Server{Addr: listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	log.Fatal(srv.ListenAndServe())
+	// Two possible entries, either or both:
+	//   TCP (YOUSHU_LISTEN) — direct LAN access and MCP clients,
+	//     protected by the app login / MCP tokens.
+	//   Unix socket (YOUSHU_SOCKET) — fnOS unified gateway, which
+	//     validates the NAS session and forwards under a path prefix.
+	errCh := make(chan error, 2)
+	servers := 0
+	if socketPath := os.Getenv("YOUSHU_SOCKET"); socketPath != "" {
+		prefix := "/" + strings.Trim(envOr("YOUSHU_GATEWAY_PREFIX", "/app/youshu"), "/")
+		ln, err := listenUnix(socketPath)
+		if err != nil {
+			log.Fatalf("gateway socket %s: %v", socketPath, err)
+		}
+		servers++
+		log.Printf("youshu gateway listening on unix:%s prefix=%s data=%s", socketPath, prefix, abs)
+		srv := &http.Server{Handler: gatewayHandler(prefix, mux), ReadHeaderTimeout: 10 * time.Second}
+		go func() { errCh <- srv.Serve(ln) }()
+	}
+	if listen := envOr("YOUSHU_LISTEN", "127.0.0.1:18787"); listen != "off" {
+		servers++
+		log.Printf("youshu listening on http://%s data=%s", listen, abs)
+		srv := &http.Server{Addr: listen, Handler: directHandler(mux), ReadHeaderTimeout: 10 * time.Second}
+		go func() { errCh <- srv.ListenAndServe() }()
+	}
+	if servers == 0 {
+		log.Fatal("no listener configured: set YOUSHU_LISTEN and/or YOUSHU_SOCKET")
+	}
+	log.Fatal(<-errCh)
+}
+
+// listenUnix binds a Unix socket, removing a stale socket file left
+// by a previous run. The socket is group/world accessible so the
+// fnOS gateway process (different user) can connect; the app login
+// still protects the UI.
+func listenUnix(path string) (net.Listener, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	if _, err := os.Stat(path); err == nil {
+		os.Remove(path)
+	}
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		return nil, err
+	}
+	os.Chmod(path, 0o777)
+	return ln, nil
 }

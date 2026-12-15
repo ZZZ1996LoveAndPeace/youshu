@@ -488,6 +488,12 @@ box-shadow:var(--shadow);padding:36px 40px;width:340px;max-width:100%}
 .composeform input[type=text],.composeform input[type=email]{width:100%}
 .composeform textarea{min-height:320px;line-height:1.65}
 .addrwrap{position:relative}.addrsuggest{position:absolute;left:0;right:0;top:100%;z-index:20;background:var(--panel);border:1px solid var(--border);border-radius:10px;box-shadow:var(--shadow);overflow:hidden;display:none}.addrsuggest div{padding:8px 12px;cursor:pointer}.addrsuggest div:hover{background:var(--hover)}
+.condrow{display:flex;gap:8px;margin-bottom:8px}
+.condrow select{flex:0 0 220px}
+.condrow input{flex:1}
+.portgrid{display:grid;grid-template-columns:1fr 1fr;gap:0 12px}
+.infotable td:first-child{width:180px}
+.restorerow button{margin-left:10px}
 .aibadge{background:#7c3aed;color:#fff;font-size:12px;font-weight:600;border-radius:6px;padding:2px 8px}
 .srcbadge{background:var(--chip);color:var(--muted);font-size:12px;border-radius:6px;padding:2px 8px}
 /* ---- mobile topbar + drawer (desktop hidden) ---- */
@@ -563,6 +569,31 @@ background:var(--chip);font-size:14px;min-height:36px}
 .content td,.content th{white-space:nowrap;padding:8px 10px 8px 0}
 .content pre.code{max-width:100%}
 input,select,textarea{font-size:16px}
+/* long unbroken strings (emails/URLs/hosts) wrap instead of overflowing */
+.content,.readpane{overflow-wrap:anywhere}
+.sendercard>div{min-width:0}
+.attachlist a{max-width:100%}
+.toolbar select{max-width:52vw}
+.toolbar button,.batchbar button{min-height:38px}
+.diag .step>*{min-width:0}
+.nav .folders a,.nav a.item{overflow-wrap:anywhere}
+/* rule condition row: field select takes its own row, value+delete below */
+.condrow{flex-wrap:wrap}
+.condrow select{flex:1 1 100%}
+.condrow input{min-width:0}
+/* account advanced params: port/security columns may shrink below content */
+.portgrid{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+.portgrid select,.portgrid input{min-width:0}
+/* file-upload rows wrap instead of overflowing the card */
+.content input[type=file]{max-width:100%}
+.importrow{flex-wrap:wrap}
+.restorerow{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.restorerow button{margin-left:0}
+/* search/export rows: select shares the row with its button */
+.content .contactsearch select,.content .exportrow select{width:auto;flex:1;min-width:0}
+/* system info table wraps in place instead of scrolling sideways */
+.infotable td{white-space:normal}
+.infotable td:first-child{width:92px}
 }
 </style></head><body class="density-{{.Prefs.Density}}">
 {{end}}
@@ -1012,7 +1043,7 @@ IMAP IDLE 实时监听（新邮件立即同步；服务器不支持时自动回�
 <div class="grid2">
 <div><label class="f">收信主机（IMAP）</label>
 <input type="text" name="imap_host" id="f-imap-host" value="{{.Form.IMAPHost}}" style="width:100%"></div>
-<div style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px">
+<div class="portgrid">
 <div><label class="f">端口</label>
 <input type="number" name="imap_port" id="f-imap-port" value="{{.Form.IMAPPort}}" style="width:100%"></div>
 <div><label class="f">加密</label>
@@ -1023,7 +1054,7 @@ IMAP IDLE 实时监听（新邮件立即同步；服务器不支持时自动回�
 </select></div></div>
 <div><label class="f">收信主机（POP3）</label>
 <input type="text" name="pop3_host" id="f-pop3-host" value="{{.Form.POP3Host}}" style="width:100%"></div>
-<div style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px">
+<div class="portgrid">
 <div><label class="f">端口</label>
 <input type="number" name="pop3_port" id="f-pop3-port" value="{{.Form.POP3Port}}" style="width:100%"></div>
 <div><label class="f">加密</label>
@@ -1034,7 +1065,7 @@ IMAP IDLE 实时监听（新邮件立即同步；服务器不支持时自动回�
 </select></div></div>
 <div><label class="f">SMTP 主机（发信）</label>
 <input type="text" name="smtp_host" id="f-smtp-host" value="{{.Form.SMTPHost}}" style="width:100%"></div>
-<div style="display:grid;grid-template-columns:1fr 1fr;gap:0 12px">
+<div class="portgrid">
 <div><label class="f">端口</label>
 <input type="number" name="smtp_port" id="f-smtp-port" value="{{.Form.SMTPPort}}" style="width:100%"></div>
 <div><label class="f">加密</label>
@@ -1249,8 +1280,8 @@ document.getElementById('copyjson').addEventListener('click',function(){
 {{template "flash" .}}
 <div class="card">
 <h3>运行信息</h3>
-<table>
-<tr><td class="muted" style="width:180px">邮枢版本</td><td>{{.Version}}</td></tr>
+<table class="infotable">
+<tr><td class="muted">邮枢版本</td><td>{{.Version}}</td></tr>
 <tr><td class="muted">数据目录</td><td><code>{{.DataDir}}</code></td></tr>
 <tr><td class="muted">数据库大小</td><td>{{.DBSize}}（schema v{{.SchemaVersion}}）</td></tr>
 <tr><td class="muted">账号 / 邮件</td><td>{{len .Accounts}} 个账号 · 共 {{.Counts.Total}} 封 · 未读 {{.Counts.Unread}} · 星标 {{.Counts.Flagged}} · 有附件 {{.Counts.Attach}}</td></tr>
@@ -1350,11 +1381,11 @@ document.getElementById('copyjson').addEventListener('click',function(){
 <label class="f">条件（匹配不区分大小写；收件账号填账号 ID 见下方列表，附件填 1=有 / 0=无）</label>
 <div id="conds">
 {{range .Form.Conditions}}
-<div class="condrow" style="display:flex;gap:8px;margin-bottom:8px">
-<select name="cond_field" style="flex:0 0 220px">
+<div class="condrow">
+<select name="cond_field">
 {{$cur := .Field}}{{range condFields}}<option value="{{.Value}}" {{if eq .Value $cur}}selected{{end}}>{{.Label}}</option>{{end}}
 </select>
-<input type="text" name="cond_value" value="{{.Value}}" style="flex:1" placeholder="值">
+<input type="text" name="cond_value" value="{{.Value}}" placeholder="值">
 <button type="button" class="plain cond-del">✕</button>
 </div>
 {{end}}
@@ -1431,12 +1462,12 @@ CSV 格式：表头 name,email,note,group（中文表头 姓名/邮箱/备注/�
 <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
 <form class="inline" method="post" action="/settings/contacts/extract"><button class="plain">从历史邮件一键提取</button></form>
 <a href="/settings/contacts/export"><button type="button" class="plain">导出 CSV</button></a>
-<form class="inline" method="post" action="/settings/contacts/import" enctype="multipart/form-data" style="display:flex;gap:8px;align-items:center">
+<form class="inline importrow" method="post" action="/settings/contacts/import" enctype="multipart/form-data" style="display:flex;gap:8px;align-items:center">
 <input type="file" name="csv" accept=".csv,text/csv" required><button class="plain">导入 CSV</button></form>
 </div>
 </div>
 <div class="card">
-<form method="get" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
+<form method="get" class="contactsearch" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">
 <input type="search" name="q" value="{{.Query}}" placeholder="搜索姓名 / 邮箱 / 备注 / 分组" style="flex:1;min-width:200px">
 <select name="group"><option value="">全部分组</option>
 {{range .Groups}}<option value="{{.}}" {{if eq . $.Group}}selected{{end}}>{{.}}</option>{{end}}</select>
@@ -1684,17 +1715,17 @@ document.querySelectorAll('.addrinput').forEach(function(input){
 <p class="muted">上传邮枢完整备份 zip。恢复前会自动把当前数据备份为
 <code>pre-restore-*.zip</code>；校验通过后暂存，<b>重启服务后生效</b>。
 恢复会整体替换账号、邮件、规则、通讯录与设置，请确认备份来源可信。</p>
-<form method="post" action="/settings/backup/restore" enctype="multipart/form-data"
+<form method="post" class="restorerow" action="/settings/backup/restore" enctype="multipart/form-data"
  onsubmit="return confirm('确定恢复这份备份？当前数据会先自动备份，重启服务后切换到备份数据。')">
 <input type="file" name="backup" accept=".zip" required>
-<button class="danger" style="margin-left:10px">上传并暂存恢复</button>
+<button class="danger">上传并暂存恢复</button>
 </form>
 </div>
 <div class="card" id="export">
 <h3>单账号邮件导出（.eml）</h3>
 <p class="muted">按文件夹导出 .eml 原文 zip，附件为服务器原件（导出时逐封拉取，邮件多时需要一段时间）。
 拉取失败的邮件会用本地内容重建并列入包内 <code>_export-report.txt</code> 失败清单。</p>
-<form method="post" action="/settings/backup/export" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+<form method="post" class="exportrow" action="/settings/backup/export" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
 <select name="account_id">{{range .Accounts}}<option value="{{.ID}}">{{.Email}}</option>{{end}}</select>
 <button>开始导出</button></form>
 {{if .ExportJob}}<div style="margin-top:14px" id="export-status">

@@ -3,10 +3,11 @@
         "youshu.Application": {
             "title": "邮枢",
             "icon": "images/icon_{0}.png",
-            "type": "url",
-            "protocol": "http",
-            "port": "18787",
-            "url": "/",
+            "type": "iframe",
+            "protocol": "",
+            "gatewayPrefix": "/app/youshu",
+            "gatewaySocket": "youshu.sock",
+            "url": "/app/youshu",
             "allUsers": false
         }
     }

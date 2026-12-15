@@ -24,6 +24,27 @@ packaging/  各平台打包（fnos/ 飞牛 fpk、docker/、desktop/、build-all.
 
 ## 更新日志
 
+### 0.9.6
+- 飞牛 fnOS 改为统一网关 + iframe 窗口内打开：桌面图标在飞牛窗口内
+  打开邮枢（`/app/youshu`，飞牛校验登录态后经 Unix Socket 转发），
+  不再跳独立页面；服务端新增 `YOUSHU_SOCKET`/`YOUSHU_GATEWAY_PREFIX`
+  网关监听（与 TCP 并存），网关层剥离路径前缀并重写页面链接、
+  重定向与会话 Cookie，SSE 实时刷新在网关下可用；`X-Trim-*` 身份头
+  仅在 Socket 入口信任、TCP 入口剥离，应用自身登录口令不变。
+  18787 直连端口保留，供局域网直连与 MCP 客户端使用
+
+### 0.9.5
+- 手机端全页面布局审计修复（约 390px 逐页核对）：规则新建/编辑的
+  条件行不再挤压（字段下拉独占一行、值输入框与删除按钮下一行）；
+  阅读页（收件箱/已发送）长发件邮箱、收件人列表、长主题、长附件名
+  换行不溢出，工具栏「移动到」下拉限宽不被长文件夹名撑破；
+  账号高级参数的端口/加密两列可收缩；通讯录 CSV 导入、备份恢复的
+  文件上传行可换行，文件选择框限宽；抽屉导航长文件夹名/保存搜索名
+  换行；设置内容中的长 URL/邮箱/主机名等长串文本换行（账号错误
+  信息、规则摘要、草稿预览、诊断详情等）；通讯录搜索与备份导出的
+  下拉与按钮同行；系统「运行信息」表就地换行不再横向滚动；
+  阅读/批量工具栏按钮加大触控高度。桌面端布局不受影响
+
 ### 0.9.4
 - 手机端设置中心布局修复：设置页在窄屏恢复单列（此前桌面三列
   规则未被移动端覆盖，顶栏被挤、内容截断）；顶栏一行固定，
@@ -231,7 +252,9 @@ YOUSHU_DATA_DIR=./data ./youshu-server
 | 变量 | 说明 |
 |---|---|
 | `YOUSHU_DATA_DIR` | 数据目录（默认 `./data`） |
-| `YOUSHU_LISTEN` | 监听地址（默认 `127.0.0.1:18787`） |
+| `YOUSHU_LISTEN` | TCP 监听地址（默认 `127.0.0.1:18787`，`off` 关闭） |
+| `YOUSHU_SOCKET` | Unix Socket 路径，飞牛统一网关入口（可选，与 TCP 并存） |
+| `YOUSHU_GATEWAY_PREFIX` | 网关路径前缀（默认 `/app/youshu`） |
 | `YOUSHU_ADMIN_PASSWORD` / `YOUSHU_ADMIN_PASSWORD_FILE` | 界面口令（不设则首次访问设置） |
 | `YOUSHU_MASTER_PASSWORD` | 用主密码派生授权码加密密钥（不设则用数据目录内 `master.key`） |
 | `YOUSHU_MCP_TOKEN_READ/ORGANIZE/SEND/PURGE/CONTACTS` | 预置 MCP token（也可在界面「设置」生成） |

@@ -7,7 +7,7 @@ services:
     build:
       context: ../..
       dockerfile: packaging/docker/Dockerfile
-    image: youshu:0.9.4
+    image: youshu:0.9.6
     container_name: youshu
     restart: unless-stopped
     ports:

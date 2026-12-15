@@ -1,5 +1,5 @@
 appname               = youshu
-version               = 0.9.4
+version               = 0.9.6
 display_name          = 邮枢
 desc                  = 人机共用的聚合邮箱：多账号 IMAP（IDLE 实时）/POP3 同步、全文搜索、新邮件 Webhook 提醒，并提供 MCP 接口供 AI 助手筛选、标记与代发邮件。
 platform              = x86
@@ -12,4 +12,4 @@ desktop_applaunchname = youshu.Application
 ctl_stop              = true
 service_port          = 18787
 checkport             = true
-changelog             = 0.9.4：手机端设置中心布局修复——设置页恢复单列（顶栏一行固定、二级导航改顶部横向滚动标签、内容全宽独立滚动，卡片/表单/表格适配窄屏）。桌面端不受影响，升级数据保留。
+changelog             = 0.9.6：改为飞牛统一网关 + iframe 窗口内打开——桌面图标在飞牛窗口内打开邮枢（/app/youshu，经 Unix Socket 转发，复用飞牛登录态），不再跳独立页面；18787 直连端口保留，供局域网直连与 MCP 客户端使用。应用自身登录口令不变，升级数据保留。
