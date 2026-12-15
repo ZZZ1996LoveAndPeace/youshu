@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +19,11 @@ type Store struct {
 }
 
 func OpenStore(dataDir string, vault *Vault) (*Store, error) {
+	// A staged restore (see backup.go) is applied before the
+	// database is opened, so the swap never fights a live handle.
+	if err := applyPendingRestore(dataDir); err != nil {
+		return nil, fmt.Errorf("apply pending restore: %w", err)
+	}
 	dsn := "file:" + filepath.Join(dataDir, "youshu.db") + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -106,7 +112,40 @@ func (s *Store) migrate() error {
 	if err := s.migrateV6(); err != nil {
 		return err
 	}
-	return s.migrateV7()
+	if err := s.migrateV7(); err != nil {
+		return err
+	}
+	return s.migrateV8()
+}
+
+// schemaVersionAtLeast compares the stored schema_version numerically
+// (string comparison breaks at "10").
+func (s *Store) schemaVersionAtLeast(n int) bool {
+	v, ok := s.GetSetting("schema_version")
+	if !ok {
+		return false
+	}
+	cur, err := strconv.Atoi(v)
+	return err == nil && cur >= n
+}
+
+// migrateV8 (v0.8.0): saved searches for the advanced search syntax.
+// Backup/restore and account export need no schema change (they work
+// on the database file / existing tables). Purely additive.
+func (s *Store) migrateV8() error {
+	if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS saved_searches(
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		name TEXT NOT NULL UNIQUE,
+		query TEXT NOT NULL,
+		sort_order INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL)`); err != nil {
+		return fmt.Errorf("migrate v8: %w", err)
+	}
+	if s.schemaVersionAtLeast(8) {
+		return nil
+	}
+	return s.SetSetting("schema_version", "8")
 }
 
 // migrateV6 (v0.6.0): real-time + protocol completion — per-account
@@ -854,11 +893,15 @@ func (s *Store) ListMessages(o ListOptions) ([]*Message, error) {
 	}
 	join := ""
 	if strings.TrimSpace(o.Query) != "" {
-		// FTS5 with LIKE fallback handled by caller retry; use LIKE for
-		// substring/CJK friendliness in MVP.
-		where = append(where, "(m.subject LIKE ? OR m.from_addr LIKE ? OR m.body_text LIKE ?)")
-		like := "%" + o.Query + "%"
-		args = append(args, like, like, like)
+		// Advanced search syntax (from:/subject:/is:unread/… plus
+		// plain keywords). LIKE-based for substring/CJK friendliness.
+		sq, err := ParseSearchQuery(o.Query)
+		if err != nil {
+			return nil, err
+		}
+		conds, sargs := sq.searchWhere()
+		where = append(where, conds...)
+		args = append(args, sargs...)
 	}
 	q := `SELECT m.id,m.account_id,a.email,m.folder,m.uid,m.message_id,m.subject,m.from_addr,m.from_name,m.from_email,m.to_addr,m.date,m.snippet,m.seen,m.flagged,m.has_attach,m.size,m.pop3_uidl
 		FROM messages m JOIN accounts a ON a.id=m.account_id ` + join

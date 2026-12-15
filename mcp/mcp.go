@@ -170,11 +170,12 @@ var tools = []toolDef{
 	{"list_folders", "List folders per account with special-use kind (inbox/sent/drafts/trash/junk/archive), unread and total counts. POP3 accounts have only local INBOX/Trash/Archive.", schema(map[string]any{
 		"account_id": prop("integer", "account id, omit for all accounts"),
 	}), core.PermMailRead},
-	{"search_messages", "Full-text search across subject, sender and body.", schema(map[string]any{
-		"query":       prop("string", "search keywords"),
+	{"search_messages", "Search mail across all folders (trash/junk included only via folder:). Query supports advanced syntax combined with AND: from:x to:x subject:x has:attachment is:unread|read|starred|unstarred before:YYYY-MM-DD after:YYYY-MM-DD account:email-or-id folder:inbox|sent|drafts|trash|junk|archive|name, \"quoted phrase\", plus plain keywords matching subject/sender/recipient/body.", schema(map[string]any{
+		"query":       prop("string", "keywords and/or advanced syntax, e.g. from:alice subject:账单 is:unread has:attachment after:2026-12-01"),
 		"account_id":  prop("integer", "account id, omit for all accounts"),
 		"unseen_only": prop("boolean", "only unread messages"),
 		"limit":       prop("integer", "max messages (default 50)"),
+		"offset":      prop("integer", "pagination offset"),
 	}, "query"), core.PermMailRead},
 	{"read_message", "Read one message including body text.", schema(map[string]any{
 		"message_id": prop("integer", "message id from list/search"),

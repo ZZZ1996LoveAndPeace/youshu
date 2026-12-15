@@ -57,6 +57,7 @@ func main() {
 		}
 	}
 	go svc.RunSyncLoop(context.Background(), interval)
+	go svc.RunBackupLoop(context.Background())
 
 	mux := http.NewServeMux()
 	web.NewHandler(svc).Routes(mux)

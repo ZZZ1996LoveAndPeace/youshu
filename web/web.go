@@ -101,6 +101,20 @@ func (h *Handler) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("/settings/notify", h.guard(h.settingsNotify))
 	mux.HandleFunc("/settings/notify/save", h.guard(h.saveNotify))
 	mux.HandleFunc("/settings/notify/test", h.guard(h.testNotify))
+	// Backup & restore + account export.
+	mux.HandleFunc("/settings/backup", h.guard(h.settingsBackup))
+	mux.HandleFunc("/settings/backup/create", h.guard(h.createBackup))
+	mux.HandleFunc("/settings/backup/download", h.guard(h.downloadBackup))
+	mux.HandleFunc("/settings/backup/delete", h.guard(h.deleteBackup))
+	mux.HandleFunc("/settings/backup/schedule", h.guard(h.saveBackupSchedule))
+	mux.HandleFunc("/settings/backup/restore", h.guard(h.restoreBackup))
+	mux.HandleFunc("/settings/backup/restore/cancel", h.guard(h.cancelRestore))
+	mux.HandleFunc("/settings/backup/export", h.guard(h.startExport))
+	mux.HandleFunc("/settings/backup/export/status", h.guard(h.exportStatus))
+	mux.HandleFunc("/settings/backup/export/download", h.guard(h.downloadExport))
+	// Saved searches.
+	mux.HandleFunc("/searches/save", h.guard(h.saveSearch))
+	mux.HandleFunc("/searches/delete", h.guard(h.deleteSearch))
 	// Rules + address book.
 	mux.HandleFunc("/settings/rules", h.guard(h.settingsRules))
 	mux.HandleFunc("/settings/rules/edit", h.guard(h.ruleFormPage))
@@ -225,8 +239,10 @@ func (h *Handler) navData() map[string]any {
 			navFolders[a.ID] = append(navFolders[a.ID], f)
 		}
 	}
+	savedSearches, _ := h.svc.Store.ListSavedSearches()
 	return map[string]any{
 		"Accounts": accounts, "AcctUnread": acctUnread,
+		"SavedSearches": savedSearches, "Query": "", "HighlightTerms": []string(nil),
 		"Counts":              counts{total, unread, flagged, attach},
 		"DraftCount":          draftCount,
 		"FoldersByAccount":    foldersByAccount,
@@ -291,13 +307,21 @@ func (h *Handler) inbox(w http.ResponseWriter, r *http.Request) {
 		}
 	} else if view == "flagged" || view == "attach" {
 		opts.ExcludeTrashJunk = true
+	} else if strings.TrimSpace(q.Get("q")) != "" {
+		// Search spans all folders; trash/junk only when the query
+		// explicitly targets a folder (folder:trash etc.).
+		if sq, err := core.ParseSearchQuery(q.Get("q")); err == nil && sq.Folder == "" {
+			opts.ExcludeTrashJunk = true
+		}
 	} else {
 		opts.InboxOnly = true
 	}
 	msgs, err := h.svc.Store.ListMessages(opts)
+	searchErr := ""
 	if err != nil {
-		http.Error(w, err.Error(), 500)
-		return
+		// e.g. malformed before:/after: date — show, don't 500.
+		searchErr = "搜索条件有误：" + err.Error()
+		msgs = nil
 	}
 	hasNext := len(msgs) > pageSize
 	if hasNext {
@@ -309,9 +333,15 @@ func (h *Handler) inbox(w http.ResponseWriter, r *http.Request) {
 	data["AccountID"] = accountID
 	data["Folder"] = folder
 	data["Query"] = q.Get("q")
+	if sq, err := core.ParseSearchQuery(q.Get("q")); err == nil {
+		data["HighlightTerms"] = sq.HighlightTerms()
+	}
 	data["View"] = view
 	data["PageNum"] = page
 	data["Error"] = q.Get("err")
+	if searchErr != "" {
+		data["Error"] = searchErr
+	}
 	data["OK"] = q.Get("ok")
 
 	mkURL := func(p int, withID int64) string {
@@ -367,6 +397,9 @@ func (h *Handler) inbox(w http.ResponseWriter, r *http.Request) {
 	}
 
 	title := "聚合收件箱"
+	if strings.TrimSpace(q.Get("q")) != "" && folder == "" {
+		title = "搜索结果"
+	}
 	isTrash := false
 	if folder != "" {
 		title = core.DecodeMailboxName(folder)

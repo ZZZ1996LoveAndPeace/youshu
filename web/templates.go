@@ -38,6 +38,7 @@ var tmpl = template.Must(template.New("youshu").Funcs(template.FuncMap{
 	},
 	"joinAddrs":   func(list []string) string { return strings.Join(list, ", ") },
 	"ruleSummary": ruleSummary,
+	"highlight":   highlightHTML,
 	"condFields": func() []struct{ Value, Label string } {
 		return []struct{ Value, Label string }{
 			{core.CondFromContains, "发件人包含"},
@@ -192,6 +193,67 @@ func relTime(t time.Time) string {
 	}
 }
 
+// highlightHTML escapes text and wraps case-insensitive occurrences
+// of the search terms in <mark>. Escaping happens per segment, so
+// message content can never inject markup (XSS-safe).
+func highlightHTML(text string, terms []string) template.HTML {
+	var clean []string
+	for _, t := range terms {
+		if strings.TrimSpace(t) != "" {
+			clean = append(clean, t)
+		}
+	}
+	if len(clean) == 0 || text == "" {
+		return template.HTML(template.HTMLEscapeString(text))
+	}
+	lower := strings.ToLower(text)
+	if len(lower) != len(text) {
+		// Lowercasing changed byte length (rare scripts): byte
+		// offsets would misalign, skip highlighting.
+		return template.HTML(template.HTMLEscapeString(text))
+	}
+	type span struct{ start, end int }
+	var spans []span
+	for _, t := range clean {
+		lt := strings.ToLower(t)
+		for i := 0; ; {
+			j := strings.Index(lower[i:], lt)
+			if j < 0 {
+				break
+			}
+			spans = append(spans, span{i + j, i + j + len(lt)})
+			i += j + len(lt)
+		}
+	}
+	if len(spans) == 0 {
+		return template.HTML(template.HTMLEscapeString(text))
+	}
+	// Merge overlapping spans (byte offsets are safe here: terms and
+	// text are matched on the lowercased copy, whose byte layout
+	// matches for the scripts mail subjects use; guard bounds anyway).
+	for i := 0; i < len(spans); i++ {
+		for j := i + 1; j < len(spans); j++ {
+			if spans[j].start < spans[i].start {
+				spans[i], spans[j] = spans[j], spans[i]
+			}
+		}
+	}
+	var b strings.Builder
+	pos := 0
+	for _, sp := range spans {
+		if sp.start < pos || sp.end > len(text) {
+			continue
+		}
+		b.WriteString(template.HTMLEscapeString(text[pos:sp.start]))
+		b.WriteString("<mark>")
+		b.WriteString(template.HTMLEscapeString(text[sp.start:sp.end]))
+		b.WriteString("</mark>")
+		pos = sp.end
+	}
+	b.WriteString(template.HTMLEscapeString(text[pos:]))
+	return template.HTML(b.String())
+}
+
 func senderName(name, email, from string) string {
 	if strings.TrimSpace(name) != "" {
 		return name
@@ -245,6 +307,16 @@ body{font-family:system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-se
 margin:0;color:var(--fg);background:var(--bg);font-size:15px;overflow:hidden}
 a{color:inherit;text-decoration:none}
 .muted{color:var(--muted);font-size:13px}.err{color:var(--danger)}.ok{color:var(--accent)}
+mark{background:#fde68a;color:inherit;border-radius:2px;padding:0 1px}
+:root[data-theme="dark"] mark{background:#92600a}
+@media(prefers-color-scheme:dark){:root[data-theme="auto"] mark{background:#92600a}}
+.nav .savedrow{display:flex;align-items:center}
+.nav .savedrow a.item{flex:1;min-width:0}
+.nav .saveddel button{border:0;background:transparent;color:var(--muted);padding:2px 6px}
+.searchhint{font-size:12px;color:var(--muted);margin-top:6px;line-height:1.7}
+.searchhint code{font-size:11px}
+.savesearch{display:flex;gap:8px;margin-top:8px}
+.savesearch input{flex:1;min-width:0}
 input,select,button,textarea{font:inherit}
 button{background:var(--accent);color:var(--accent-fg);border:0;border-radius:8px;
 cursor:pointer;padding:8px 16px}
@@ -443,6 +515,12 @@ border-right:0;border-bottom:1px solid var(--border);padding:10px}
 {{if .Counts.Flagged}}<span class="count dim">{{.Counts.Flagged}}</span>{{end}}</a>
 <a class="item {{if eq .View "attach"}}active{{end}}" href="/?view=attach">📎 有附件
 {{if .Counts.Attach}}<span class="count dim">{{.Counts.Attach}}</span>{{end}}</a>
+{{if .SavedSearches}}<h4>保存的搜索</h4>
+{{range .SavedSearches}}<div class="savedrow">
+<a class="item {{if eq $.Query .Query}}active{{end}}" href="/?q={{.Query | urlquery}}" title="{{.Query}}">🔍 {{.Name}}</a>
+<form class="saveddel" method="post" action="/searches/delete"
+ onsubmit="return confirm('删除保存的搜索「{{.Name}}」？')">
+<input type="hidden" name="id" value="{{.ID}}"><button title="删除">×</button></form></div>{{end}}{{end}}
 <h4>我的邮箱</h4>
 {{range .Accounts}}
 <a class="acct {{if and (eq .ID $.AccountID) (eq $.Folder "")}}active{{end}}" href="/?account={{.ID}}">
@@ -487,6 +565,7 @@ es.addEventListener('counts',function(e){
 <a class="item {{if eq .Section "rules"}}active{{end}}" href="/settings/rules">⚖ 收信分类规则</a>
 <a class="item {{if eq .Section "contacts"}}active{{end}}" href="/settings/contacts">👥 通讯录</a>
 <a class="item {{if eq .Section "notify"}}active{{end}}" href="/settings/notify">🔔 提醒</a>
+<a class="item {{if eq .Section "backup"}}active{{end}}" href="/settings/backup">💾 备份与恢复</a>
 <a class="item {{if eq .Section "mcp"}}active{{end}}" href="/settings/mcp">✦ AI / MCP 接入</a>
 <a class="item {{if eq .Section "system"}}active{{end}}" href="/settings/system">ⓘ 系统与诊断</a>
 </aside>
@@ -517,10 +596,20 @@ const pages = `
 <div class="listhead">
 <h2>{{.Title}}</h2>
 <form class="searchrow" method="get">
-<input type="search" name="q" value="{{.Query}}" placeholder="搜索主题 / 发件人 / 正文">
+<input type="search" name="q" value="{{.Query}}" placeholder="搜索：关键词或 from: subject: is:unread has:attachment…">
 {{if .AccountID}}<input type="hidden" name="account" value="{{.AccountID}}">{{end}}
-{{if ne .View "all"}}<input type="hidden" name="view" value="{{.View}}">{{end}}
 <button>搜索</button></form>
+<details class="searchhint"><summary>搜索语法</summary>
+<code>from:alice</code> 发件人 · <code>to:bob</code> 收件人 · <code>subject:账单</code> 主题 ·
+<code>has:attachment</code> 有附件 · <code>is:unread</code>/<code>is:read</code> 未读/已读 ·
+<code>is:starred</code> 星标 · <code>before:2026-12-01</code> / <code>after:2026-12-01</code> 日期 ·
+<code>account:qq.com</code> 账号 · <code>folder:inbox</code> 文件夹（inbox/sent/trash/archive…）·
+<code>"完整短语"</code>。多个条件组合为「且」；搜索跨全部文件夹（不含回收站/垃圾邮件，除非用 folder: 指定）。
+</details>
+{{if .Query}}<form class="savesearch" method="post" action="/searches/save">
+<input type="hidden" name="query" value="{{.Query}}">
+<input type="text" name="name" placeholder="给这个搜索起个名，保存到左导航" required>
+<button class="plain">保存搜索</button></form>{{end}}
 {{if .Error}}<p class="flash err">{{.Error}}</p>{{end}}{{if .OK}}<p class="flash ok">{{.OK}}</p>{{end}}
 {{if .IsTrash}}<p class="muted" style="margin:0 0 8px">回收站里的邮件可「彻底删除」（不可恢复）；普通删除只是移到回收站。</p>{{end}}
 {{if .AccountIsPOP3}}<p class="muted" style="margin:0 0 8px">POP3 账号：已读 / 星标 / 移动 / 删除仅本地生效，不同步服务器。</p>{{end}}
@@ -556,11 +645,11 @@ const pages = `
 <a class="mainlink" href="{{$.BaseURL}}view={{$.View}}&id={{.ID}}">
 <span class="avatar" style="background:{{avatar (sender .FromName .FromEmail .From)}}">{{initial (sender .FromName .FromEmail .From)}}</span>
 <span class="main">
-<span class="row1"><span class="from">{{sender .FromName .FromEmail .From}}</span>
+<span class="row1"><span class="from">{{highlight (sender .FromName .FromEmail .From) $.HighlightTerms}}</span>
 {{if .HasAttach}}<span title="附件">📎</span>{{end}}
 <span class="time">{{reltime .Date}}</span></span>
-<span class="subj">{{if .Subject}}{{.Subject}}{{else}}(无主题){{end}}{{if eq $.AccountID 0}}<span class="tag">{{.AccountMail}}</span>{{end}}</span>
-<span class="snip">{{.Snippet}}</span>
+<span class="subj">{{if .Subject}}{{highlight .Subject $.HighlightTerms}}{{else}}(无主题){{end}}{{if eq $.AccountID 0}}<span class="tag">{{.AccountMail}}</span>{{end}}</span>
+<span class="snip">{{highlight .Snippet $.HighlightTerms}}</span>
 </span></a>
 <button class="starbtn{{if .Flagged}} on{{end}}" formaction="/star" name="id" value="{{.ID}}"
  title="{{if .Flagged}}取消星标{{else}}加星标{{end}}">{{if .Flagged}}★{{else}}☆{{end}}</button>
@@ -1384,4 +1473,113 @@ document.querySelectorAll('.addrinput').forEach(function(input){
 {{else}}<div class="placeholder">← 选择一封已发送邮件查看</div>{{end}}
 </section>
 </div>{{template "foot"}}{{end}}
+
+{{define "settings_backup"}}{{template "head" .}}
+<div class="shell settings">
+{{template "nav" .}}{{template "subnav" .}}
+<main class="content"><div class="inner">
+<h2>备份与恢复</h2>
+{{template "flash" .}}
+{{if .Pending}}<div class="card" style="border-color:var(--danger)">
+<h3>⏳ 有一份恢复等待重启生效</h3>
+<p>备份版本 v{{.Pending.Manifest.Version}}（schema v{{.Pending.Manifest.SchemaVersion}}），
+备份时间 {{date .Pending.Manifest.CreatedAt}}，于 {{date .Pending.StagedAt}} 上传暂存。
+<b>重启邮枢服务后</b>将切换到这份数据；重启前界面仍是当前数据。</p>
+<form class="inline" method="post" action="/settings/backup/restore/cancel"
+ onsubmit="return confirm('取消这次待恢复？当前数据保持不变。')">
+<button class="danger">取消待恢复</button></form>
+</div>{{end}}
+<div class="card">
+<h3>手动备份</h3>
+<p class="muted">导出完整备份包（zip）：数据库一致性快照（账号、邮件、规则、通讯录、草稿、设置都在库中）
++ manifest。备份包含全部邮件正文，请妥善保管；邮箱授权码在库中为加密形态，
+<b>master.key / 主密码不在备份内</b>——恢复到新的数据目录时需保留原 master.key
+（或相同的 YOUSHU_MASTER_PASSWORD），否则授权码无法解密、需重新填写。</p>
+<form method="post" action="/settings/backup/create" style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">
+<label style="display:flex;gap:6px;align-items:center">
+<input type="checkbox" name="include_attachments" value="1"> 包含附件缓存</label>
+<button>立即备份并下载</button>
+<button class="plain" name="store_only" value="1">仅存到服务器</button>
+</form>
+</div>
+<div class="card">
+<h3>定时自动备份</h3>
+<form method="post" action="/settings/backup/schedule">
+<label style="display:flex;gap:8px;align-items:center;margin:8px 0">
+<input type="checkbox" name="enabled" value="1"{{if .Schedule.Enabled}} checked{{end}}> 启用自动备份</label>
+<div class="grid2">
+<div><label class="f">频率</label>
+<select name="interval">
+<option value="daily"{{if eq .Schedule.Interval "daily"}} selected{{end}}>每日</option>
+<option value="weekly"{{if eq .Schedule.Interval "weekly"}} selected{{end}}>每周</option>
+</select></div>
+<div><label class="f">保留最近几份（仅自动备份，手动/恢复前备份不清理）</label>
+<input type="number" name="keep" min="1" max="365" value="{{.Schedule.Keep}}"></div>
+</div>
+<label style="display:flex;gap:8px;align-items:center;margin:12px 0">
+<input type="checkbox" name="include_attachments" value="1"{{if .Schedule.IncludeAttachments}} checked{{end}}>
+自动备份包含附件缓存</label>
+<p class="muted">存放在数据目录 <code>backups/</code>。
+{{if .Schedule.LastAt}}上次自动备份：{{date .Schedule.LastAt}}。{{else}}尚未执行过自动备份。{{end}}
+{{if .Schedule.LastError}}<span class="err">上次失败：{{.Schedule.LastError}}</span>{{end}}</p>
+<button>保存定时设置</button>
+</form>
+</div>
+<div class="card">
+<h3>服务器上的备份</h3>
+<table><tr><th>文件</th><th>大小</th><th>时间</th><th></th></tr>
+{{range .BackupRows}}<tr>
+<td><code>{{.Name}}</code></td><td class="muted">{{.SizeLabel}}</td><td class="muted">{{date .ModTime}}</td>
+<td style="white-space:nowrap"><a href="/settings/backup/download?name={{.Name | urlquery}}"><button type="button" class="plain">下载</button></a>
+<form class="inline" method="post" action="/settings/backup/delete"
+ onsubmit="return confirm('删除备份 {{.Name}}？')">
+<input type="hidden" name="name" value="{{.Name}}"><button class="danger">删除</button></form></td></tr>
+{{else}}<tr><td colspan="4" class="muted">还没有备份。点上方「立即备份」或启用定时备份。</td></tr>{{end}}
+</table>
+</div>
+<div class="card">
+<h3>从备份恢复</h3>
+<p class="muted">上传邮枢完整备份 zip。恢复前会自动把当前数据备份为
+<code>pre-restore-*.zip</code>；校验通过后暂存，<b>重启服务后生效</b>。
+恢复会整体替换账号、邮件、规则、通讯录与设置，请确认备份来源可信。</p>
+<form method="post" action="/settings/backup/restore" enctype="multipart/form-data"
+ onsubmit="return confirm('确定恢复这份备份？当前数据会先自动备份，重启服务后切换到备份数据。')">
+<input type="file" name="backup" accept=".zip" required>
+<button class="danger" style="margin-left:10px">上传并暂存恢复</button>
+</form>
+</div>
+<div class="card" id="export">
+<h3>单账号邮件导出（.eml）</h3>
+<p class="muted">按文件夹导出 .eml 原文 zip，附件为服务器原件（导出时逐封拉取，邮件多时需要一段时间）。
+拉取失败的邮件会用本地内容重建并列入包内 <code>_export-report.txt</code> 失败清单。</p>
+<form method="post" action="/settings/backup/export" style="display:flex;gap:10px;flex-wrap:wrap;align-items:center">
+<select name="account_id">{{range .Accounts}}<option value="{{.ID}}">{{.Email}}</option>{{end}}</select>
+<button>开始导出</button></form>
+{{if .ExportJob}}<div style="margin-top:14px" id="export-status">
+{{if .ExportJob.Running}}<p>⏳ 正在导出… <span id="export-progress">{{.ExportJob.Done}} / {{.ExportJob.Total}}</span> 封</p>
+<script>
+(function(){
+var id="{{.ExportJob.ID}}";
+function poll(){
+  fetch('/settings/backup/export/status?id='+id).then(function(r){return r.json()}).then(function(d){
+    if(d.running){
+      document.getElementById('export-progress').textContent=d.done+' / '+d.total;
+      setTimeout(poll,1500);
+    }else{ location.href='/settings/backup?export='+id+'#export'; }
+  }).catch(function(){ setTimeout(poll,3000); });
+}
+setTimeout(poll,1500);
+})();
+</script>
+{{else if .ExportJob.Err}}<p class="err">导出失败：{{.ExportJob.Err}}</p>
+{{else}}<p class="ok">✅ 导出完成：{{.ExportJob.Result.Account}} 共 {{.ExportJob.Result.Total}} 封，
+写入 {{.ExportJob.Result.Exported}} 封{{if .ExportJob.Result.Failures}}，
+失败/重建 {{len .ExportJob.Result.Failures}} 封（详见包内 _export-report.txt）{{end}}。</p>
+{{range .ExportJob.Result.Failures}}<div class="muted">[{{if .Reconstructed}}已重建{{else}}失败{{end}}]
+{{.Folder}} UID {{.UID}}《{{.Subject}}》：{{.Error}}</div>{{end}}
+<p style="margin-top:10px"><a href="/settings/backup/export/download?id={{.ExportJob.ID}}">
+<button type="button">下载导出 zip</button></a></p>{{end}}
+</div>{{end}}
+</div>
+</div></main></div>{{template "foot"}}{{end}}
 `

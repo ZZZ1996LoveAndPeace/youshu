@@ -340,8 +340,8 @@ func TestMigrateV6ToV7(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer store2.Close()
-	if v := store2.GetSettingDefault("schema_version", ""); v != "7" {
-		t.Errorf("schema=%q want 7", v)
+	if v := store2.GetSettingDefault("schema_version", ""); v != "8" {
+		t.Errorf("schema=%q want 8 (migrates through v7 to current)", v)
 	}
 	if msgs, _ := store2.ListMessages(ListOptions{InboxOnly: true}); len(msgs) != 1 {
 		t.Errorf("messages after upgrade=%d", len(msgs))
